@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ReelCraft Studio · 基于 DeepAgents 的多智能体影视剪辑工作台</title>
+  <title>ReelCraft Studio · 多智能体影视剪辑工作台</title>
   <meta
     name="description"
-    content="ReelCraft Studio 是一个结合 DeepAgents、LangGraph、Faster-Whisper 与 FFmpeg 的多智能体影视剪辑系统：自然语言检索台词、毫秒级听音精校、自动落盘分镜计划并输出混剪视频与高清 GIF。"
+    content="ReelCraft Studio：基于 DeepAgents、LangGraph、Faster-Whisper 与 FFmpeg 的多智能体影视检索与自动剪辑工作台。"
   />
   <link rel="icon" type="image/png" sizes="64x64" href="assets/favicon.png" />
   <link rel="shortcut icon" type="image/png" href="assets/favicon.png" />
@@ -14,7 +14,6 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <!-- 顶部导航栏 -->
   <header class="site-header" id="top">
     <div class="container header-inner">
       <a class="brand" href="#top" aria-label="ReelCraft Studio 首页">
@@ -23,22 +22,21 @@
         </span>
         <span class="brand-text">
           <strong>ReelCraft Studio</strong>
-          <small>DeepAgents 影视剪辑工作台</small>
+          <small>多智能体影视剪辑工作台</small>
         </span>
       </a>
 
       <nav class="nav-links" id="navLinks" aria-label="主导航">
         <a href="#architecture">系统架构</a>
-        <a href="#demo">协作演示</a>
-        <a href="#storyboard">分镜时间轴</a>
-        <a href="#tools">核心工具链</a>
-        <a href="#quickstart">快速部署</a>
+        <a href="#demo">执行流程</a>
+        <a href="#storyboard">分镜方案</a>
+        <a href="#tools">工具链</a>
+        <a href="#quickstart">本地运行</a>
       </nav>
 
       <div class="header-actions">
         <a
           class="btn btn-outline btn-sm"
-          data-github-link
           href="https://github.com/haihai666666/ReelCraft-Studio"
           target="_blank"
           rel="noopener noreferrer"
@@ -65,7 +63,6 @@
   </header>
 
   <main>
-    <!-- Hero 区域 -->
     <section class="hero">
       <div class="hero-glow" aria-hidden="true"></div>
       <div class="container hero-grid">
@@ -76,88 +73,85 @@
           </div>
 
           <h1>
-            用自然语言指挥你的<br />
-            <span class="gradient-text">AI 影视剪辑导演组</span>
+            自然语言驱动的<br />
+            <span class="gradient-text">多智能体影视剪辑工作台</span>
           </h1>
 
           <p class="hero-lead">
-            <strong>ReelCraft Studio</strong> 是一套面向本地电影库的多智能体影视剪辑工作台。
-            由 <strong>主导演</strong>、<strong>剧本考据员</strong> 与 <strong>剪辑执行师</strong> 协同分工：
-            先检索台词粗定位，再通过本地 <code>faster-whisper</code> 听音毫秒精校边界，
-            自动落盘 JSON 分镜计划并调度 FFmpeg 输出混剪 MP4 或高清 GIF 表情包。
+            <strong>ReelCraft Studio</strong> 面向本地电影素材库，通过
+            <strong>主导演</strong>、<strong>剧本考据员</strong> 与 <strong>剪辑执行师</strong> 三个独立角色协同工作：
+            先检索台词粗定位，再用本地 <code>faster-whisper</code> 做词级听音精校，
+            落盘结构化分镜方案后调度 FFmpeg 输出混剪 MP4 或 GIF 表情包。
           </p>
 
           <div class="hero-cta">
-            <a class="btn btn-primary" href="#demo">▶ 体验导演组协作演示</a>
-            <a class="btn btn-secondary" href="#quickstart">本地部署工作台</a>
+            <a class="btn btn-primary" href="#demo">查看执行流程</a>
+            <a class="btn btn-secondary" href="#quickstart">本地部署指南</a>
             <a
               class="btn btn-ghost"
-              data-github-link
               href="https://github.com/haihai666666/ReelCraft-Studio"
               target="_blank"
               rel="noopener noreferrer"
             >
-              查看源码 ↗
+              GitHub 仓库 ↗
             </a>
           </div>
 
-          <div class="role-pills" aria-label="多智能体角色">
-            <span class="role-pill coordinator"><i class="dot"></i>🎬 主导演 Coordinator</span>
-            <span class="role-pill researcher"><i class="dot"></i>🕵️ 剧本考据员 Researcher</span>
-            <span class="role-pill editor"><i class="dot"></i>✂️ 剪辑执行师 Editor</span>
+          <div class="role-pills" aria-label="智能体角色">
+            <span class="role-pill coordinator"><i class="dot"></i>主导演 Coordinator</span>
+            <span class="role-pill researcher"><i class="dot"></i>剧本考据员 script-researcher</span>
+            <span class="role-pill editor"><i class="dot"></i>剪辑执行师 video-editor</span>
           </div>
         </div>
 
-        <!-- 右侧：仿 NLE 导演台实时预览卡片 -->
-        <div class="hero-stage" aria-label="工作台协作预览">
+        <div class="hero-stage" aria-label="SSE 调度流程示例">
           <div class="window-chrome">
             <div class="window-dots">
               <span></span><span></span><span></span>
             </div>
-            <div class="window-title">ReelCraft Studio · SSE 实时导演组调度流</div>
-            <span class="status-badge">LIVE PIPELINE</span>
+            <div class="window-title">ReelCraft Studio · /api/chat/stream</div>
+            <span class="status-badge">SSE TRACE</span>
           </div>
 
           <div class="stage-prompt">
-            <span class="prompt-label">USER PROMPT</span>
-            <p>「帮我把《夏洛特烦恼》里王老师发火的名场面剪成 0.5 秒叠化转场混剪，先落盘计划再输出 MP4。」</p>
+            <span class="prompt-label">PROMPT</span>
+            <p>把《夏洛特烦恼》里王老师发火的片段剪成 0.5 秒叠化混剪，先落盘计划再输出 MP4。</p>
           </div>
 
           <div class="stage-feed">
             <div class="feed-item coordinator">
               <div class="feed-meta">
-                <span class="feed-actor">🎬 主导演</span>
+                <span class="feed-actor">主导演</span>
                 <span class="feed-tag">task → script-researcher</span>
               </div>
-              <p>识别为多片段混剪任务（模式 B），委派剧本考据员全片检索并执行听音边界精校。</p>
+              <p>识别为多片段混剪任务，委派剧本考据员检索全片大纲与候选场景。</p>
             </div>
 
             <div class="feed-item researcher">
               <div class="feed-meta">
-                <span class="feed-actor">🕵️ 剧本考据员</span>
+                <span class="feed-actor">剧本考据员</span>
                 <span class="feed-tag">transcribe_audio_window</span>
               </div>
-              <p>定位 6 个高频发火场次，基于 <code>faster-whisper</code> 词级时间戳对齐入出点，避开半句腰斩。</p>
+              <p>定位 6 个候选场次，通过 <code>faster-whisper</code> 词级时间戳对齐首尾静音停顿边界。</p>
             </div>
 
             <div class="feed-item coordinator">
               <div class="feed-meta">
-                <span class="feed-actor">🎬 主导演</span>
+                <span class="feed-actor">主导演</span>
                 <span class="feed-tag">write_file → /plans/teacher_montage.json</span>
               </div>
-              <p>分镜计划已落盘：6 段合计 <code>86.0s</code> − 5 处 <code>0.5s</code> xfade 叠化 = <strong>83.5s</strong>。</p>
+              <p>分镜方案落盘：6 段合计 <code>86.0s</code> − 5 处 <code>0.5s</code> xfade 叠化 = <strong>83.5s</strong>。</p>
             </div>
 
             <div class="feed-item editor">
               <div class="feed-meta">
-                <span class="feed-actor">✂️ 剪辑执行师</span>
+                <span class="feed-actor">剪辑执行师</span>
                 <span class="feed-tag">concat_video_clips · ok=true</span>
               </div>
-              <p>完成 6 段裁剪与叠化拼接，已交付 <code>teacher_montage.mp4</code> 并推送影院内嵌播放器。</p>
+              <p>完成裁剪、叠化合并与 ffprobe 核验，输出 <code>teacher_montage.mp4</code>。</p>
             </div>
           </div>
 
-          <!-- 底部微缩时间轴条 -->
           <div class="mini-timeline">
             <div class="timeline-ruler">
               <span>00:00.0</span>
@@ -182,47 +176,44 @@
         </div>
       </div>
 
-      <!-- 关键指标带 -->
       <div class="container">
         <div class="metrics-strip">
           <div class="metric-card">
-            <div class="metric-value">3 角色</div>
-            <div class="metric-label">主导演 + 考据员 + 剪辑师协同编排</div>
+            <div class="metric-value">3 个角色</div>
+            <div class="metric-label">主控编排、考据定位、剪辑执行解耦</div>
           </div>
           <div class="metric-card">
             <div class="metric-value">9 项工具</div>
-            <div class="metric-label">剧本检索、本地听音精校与 FFmpeg 剪辑</div>
+            <div class="metric-label">覆盖剧本检索、听音精校与 FFmpeg 剪辑</div>
           </div>
           <div class="metric-card">
             <div class="metric-value">±0.1s</div>
-            <div class="metric-label">Faster-Whisper 词级停顿分句与帧对齐</div>
+            <div class="metric-label">词级时间戳 + 0.4s 停顿分句边界对齐</div>
           </div>
           <div class="metric-card">
             <div class="metric-value">SQLite WAL</div>
-            <div class="metric-label">LangGraph 持久化多轮会话记忆与追问</div>
+            <div class="metric-label">LangGraph 持久化多轮会话与锚点复用</div>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- 系统架构区域 -->
     <section class="section" id="architecture">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker">SYSTEM ARCHITECTURE</span>
-          <h2>三角色多智能体协同架构</h2>
+          <span class="section-kicker">ARCHITECTURE</span>
+          <h2>多智能体分工与边界设计</h2>
           <p>
-            打破单一 Prompt 兼顾查台词、算时间与拼 FFmpeg 命令的脆弱模式，
-            通过 DeepAgents 隔离角色职责、虚拟文件系统沙箱与工具权限边界。
+            单 Agent 同时处理长台词检索、时间戳推算与 FFmpeg 参数拼接时，容易出现时间幻觉和上下文膨胀。
+            项目基于 DeepAgents 将流程拆分为三个职责隔离的角色，并限制各自的工具权限。
           </p>
         </div>
 
-        <!-- 架构流程图 -->
         <div class="arch-flow">
           <div class="arch-node node-client">
-            <div class="node-badge">前端工作台 · frontend/</div>
-            <h3>暗黑影院 NLE 界面</h3>
-            <p>三栏布局（会话 & 电影库 / SSE 导演直播流 / 成品画廊 & 计划检视），零构建纯静态。</p>
+            <div class="node-badge">Web 前端 · frontend/</div>
+            <h3>剪辑工作台界面</h3>
+            <p>三栏布局（会话与媒体库 / SSE 对话流 / 成品画廊与计划面板），原生 HTML/CSS/JS 实现。</p>
             <div class="node-tags">
               <span>EventSource SSE</span>
               <span>HTTP Range 播放</span>
@@ -233,13 +224,13 @@
           <div class="arch-connector" aria-hidden="true">⇄</div>
 
           <div class="arch-node node-coordinator">
-            <div class="node-badge">🎬 主导演 · main_agent.py</div>
-            <h3>编排协调者 Coordinator</h3>
-            <p>最高优先级意图分流（日常闲聊零工具调用 / 剪辑任务自动拆解），负责落盘 <code>/plans/*.json</code> 与验收交付。</p>
+            <div class="node-badge">主控 · main_agent.py</div>
+            <h3>主导演 Coordinator</h3>
+            <p>负责意图分流、任务规划、写入 <code>/plans/*.json</code> 方案以及最终交付核对。</p>
             <div class="node-tags">
               <span>DeepAgents</span>
               <span>SqliteSaver</span>
-              <span>AGENTS.md 守则</span>
+              <span>AGENTS.md</span>
             </div>
           </div>
 
@@ -247,9 +238,9 @@
 
           <div class="arch-subagents">
             <div class="arch-node node-researcher">
-              <div class="node-badge">🕵️ 子智能体 A · script-researcher</div>
-              <h3>剧本考据与听音定位专员</h3>
-              <p>只查不剪：按 10 分钟大纲粗定位 → 检索台词上下文 → 调用本地 <code>faster-whisper</code> 精校词级入出点。</p>
+              <div class="node-badge">子智能体 A · script-researcher</div>
+              <h3>剧本考据员</h3>
+              <p>先看每 10 分钟分场大纲粗定位，再检索台词上下文，最后调用本地 <code>faster-whisper</code> 精校词级入出点。</p>
               <div class="node-tags">
                 <span>get_movie_outline</span>
                 <span>search_dialogue</span>
@@ -258,9 +249,9 @@
             </div>
 
             <div class="arch-node node-editor">
-              <div class="node-badge">✂️ 子智能体 B · video-editor</div>
-              <h3>视频剪辑与质检执行师</h3>
-              <p>只剪不猜：严格按精校时间表或 JSON 方案调用 FFmpeg/FFprobe 完成精剪、叠化混剪与 GIF 导出，异常自愈重试。</p>
+              <div class="node-badge">子智能体 B · video-editor</div>
+              <h3>剪辑执行师</h3>
+              <p>严格按时间表或计划文件调用 FFmpeg/FFprobe 完成精剪、叠化混剪与 GIF 导出，工具报错时自动调整重试。</p>
               <div class="node-tags">
                 <span>cut_video_clip</span>
                 <span>concat_video_clips</span>
@@ -270,66 +261,62 @@
           </div>
         </div>
 
-        <!-- 四大核心工程亮点 -->
         <div class="feature-grid">
           <article class="feature-card">
-            <div class="feature-icon amber">🧭</div>
-            <h3>第 0 条：意图智能分流</h3>
+            <div class="feature-icon amber">01</div>
+            <h3>意图分流与上下文隔离</h3>
             <p>
-              主导演优先区分「日常交流/回顾上下文」与「影视动作执行」两种模式。
-              问候、闲聊或回忆本轮对话时严禁误触工具或错翻 <code>/plans/</code> 历史归档。
+              区分日常对话与剪辑执行两类意图：问候、追问或回顾当前会话时直接基于历史回复，
+              不触发子智能体调用，也不翻阅 <code>/plans/</code> 历史文件。
             </p>
           </article>
 
           <article class="feature-card">
-            <div class="feature-icon cyan">🎙️</div>
-            <h3>粗定位 + 本地听音毫秒精校</h3>
+            <div class="feature-icon cyan">02</div>
+            <h3>粗定位 + 局部听音精校</h3>
             <p>
-              针对稀疏台词 TXT 漏句、秒级偏移痛点，自动在目标区间前后展开局部窗口，
-              基于 <code>faster-whisper</code>（CUDA 优先、自动降级 CPU int8）与 0.4s 静音停顿规则精确切句。
+              原始台词 TXT 存在漏句与秒级误差。考据阶段会对候选区间前后展开窗口，
+              调用本地 <code>faster-whisper</code>（CUDA 优先，失败自动回退 CPU int8）结合 0.4s 静音停顿精细切句。
             </p>
           </article>
 
           <article class="feature-card">
-            <div class="feature-icon violet">🛠️</div>
-            <h3>异常自愈与工具硬约束</h3>
+            <div class="feature-icon violet">03</div>
+            <h3>结构化报错与自动重试</h3>
             <p>
-              所有媒体工具统一返回结构化 JSON（含 <code>ok</code> 与错误原因）而不直接崩溃。
-              面对单段 45s、GIF 15s 或转场越界等硬约束，执行端可读取报错并自动拆段/缩窗重试。
+              剪辑工具统一返回包含 <code>ok</code> 和错误原因的 JSON 而不直接抛异常。
+              触发单段 45s、GIF 15s 或转场越界限制时，执行端会依据反馈收缩区间或拆段重试。
             </p>
           </article>
 
           <article class="feature-card">
-            <div class="feature-icon emerald">🛡️</div>
-            <h3>沙箱边界与死循环熔断</h3>
+            <div class="feature-icon emerald">04</div>
+            <h3>沙箱约束与熔断保护</h3>
             <p>
-              内置虚拟文件系统仅开放 <code>/plans/</code> 工作区，输出目录强制路径安全清洗防止穿越；
-              FastAPI 流式层内置连续 8 次无效路径访问熔断保护，杜绝 Token 失控。
+              虚拟文件系统仅映射 <code>/plans/</code> 目录，输出文件名强制清洗防止路径穿越；
+              流式接口对连续无效路径访问设有熔断上限，避免陷入死循环。
             </p>
           </article>
         </div>
       </div>
     </section>
 
-    <!-- 交互式导演组协作演示 -->
     <section class="section section-alt" id="demo">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker">INTERACTIVE WORKFLOW SIMULATOR</span>
-          <h2>导演组 SSE 协作流程回放</h2>
+          <span class="section-kicker">WORKFLOW TRACE</span>
+          <h2>典型任务 SSE 调度流程</h2>
           <p>
-            GitHub Pages 为纯静态托管环境，下面为你还原了本地工作台真实运行时的多智能体 SSE 事件流。
-            点击切换典型场景，观察主导演与双子智能体如何分工协作。
+            完整剪辑依赖本地电影素材库与 FFmpeg 环境，以下整理了工作台在三个典型场景下的真实调度过程，
+            可切换场景逐步查看各角色的工具调用与输出。
           </p>
         </div>
 
         <div class="demo-shell">
           <div class="demo-toolbar">
-            <div class="scenario-tabs" id="scenarioTabs" role="tablist" aria-label="演示场景切换">
-              <!-- 由 main.js 渲染 -->
-            </div>
+            <div class="scenario-tabs" id="scenarioTabs" role="tablist" aria-label="场景切换"></div>
             <div class="demo-controls">
-              <button class="btn btn-primary btn-sm" id="btnReplayDemo" type="button">▶ 逐步回放</button>
+              <button class="btn btn-primary btn-sm" id="btnReplayDemo" type="button">逐步回放</button>
               <button class="btn btn-outline btn-sm" id="btnShowAllDemo" type="button">全部展开</button>
             </div>
           </div>
@@ -340,28 +327,21 @@
           </div>
 
           <div class="demo-body">
-            <div class="demo-stream" id="demoStream" aria-live="polite">
-              <!-- 由 main.js 渲染步骤流 -->
-            </div>
-
-            <aside class="demo-result-panel" id="demoResultPanel">
-              <!-- 由 main.js 渲染最终交付摘要 -->
-            </aside>
+            <div class="demo-stream" id="demoStream" aria-live="polite"></div>
+            <aside class="demo-result-panel" id="demoResultPanel"></aside>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- 真实分镜计划与时间轴检视 -->
     <section class="section" id="storyboard">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker">STORYBOARD &amp; TIMECODE INSPECTOR</span>
-          <h2>真实落盘剪辑方案检视</h2>
+          <span class="section-kicker">STORYBOARD PLAN</span>
+          <h2>剪辑计划与时间轴示例</h2>
           <p>
-            以下数据直接来自仓库中的真实方案文件
-            <code>code/agent_workspace/plans/teacher_montage.json</code>：
-            支持在可视化 NLE 时间轴与原始 JSON 之间切换，点击任意片段即可查看台词锚点与边界核查记录。
+            示例数据摘自 <code>code/agent_workspace/plans/teacher_montage.json</code>，
+            支持在分镜时间轴与原始 JSON 之间切换，点击轨道片段可查看对应的台词依据和边界核查记录。
           </p>
         </div>
 
@@ -370,37 +350,31 @@
             <div>
               <h3 id="planTitle">夏洛特烦恼 · 王老师发火名场面混剪</h3>
               <p class="plan-meta" id="planMeta">
-                6 个高光片段 · 原始总长 86.0s − 5 × 0.5s xfade 叠化 = <strong>83.5s 成片</strong>
+                6 个片段 · 原始总长 86.0s − 5 × 0.5s xfade 叠化 = <strong>83.5s 成片</strong>
               </p>
             </div>
-            <div class="segmented" role="tablist" aria-label="方案视图切换">
+            <div class="segmented" role="tablist" aria-label="视图切换">
               <button class="seg-btn active" data-view="timeline" type="button" role="tab" aria-selected="true">
-                🎞️ 分镜时间轴
+                分镜时间轴
               </button>
               <button class="seg-btn" data-view="json" type="button" role="tab" aria-selected="false">
-                { } 原始 JSON
+                原始 JSON
               </button>
             </div>
           </div>
 
-          <!-- 视图 1：可视化时间轴 + 片段详情 -->
           <div class="storyboard-pane active" id="paneTimeline">
             <div class="nle-track-wrap">
               <div class="nle-track-label">
-                <span>V1 / A1 · 混剪轨道（点击片段检视边界核查）</span>
+                <span>V1 / A1 混剪轨道（点击片段查看详情）</span>
                 <span class="mono">xfade = fade · 0.5s</span>
               </div>
-              <div class="nle-track" id="nleTrack">
-                <!-- 由 main.js 渲染 6 段 + 5 个叠化标记 -->
-              </div>
+              <div class="nle-track" id="nleTrack"></div>
             </div>
 
-            <div class="segment-inspector" id="segmentInspector">
-              <!-- 由 main.js 渲染选中片段详情 -->
-            </div>
+            <div class="segment-inspector" id="segmentInspector"></div>
           </div>
 
-          <!-- 视图 2：原始 JSON -->
           <div class="storyboard-pane" id="paneJson">
             <pre class="code-block"><code id="planRawJson"></code></pre>
           </div>
@@ -408,39 +382,34 @@
       </div>
     </section>
 
-    <!-- 9 大专用工具链 -->
     <section class="section section-alt" id="tools">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker">AGENT TOOLCHAIN</span>
+          <span class="section-kicker">TOOLCHAIN</span>
           <h2>9 项专用影视与听音工具</h2>
           <p>
-            全部基于 LangChain <code>@tool</code> 封装，面向多电影媒体库自动发现与容错解析设计，
-            按角色最小权限分配给不同智能体。
+            工具层基于 LangChain <code>@tool</code> 封装，按角色职责分别绑定给剧本考据员与剪辑执行师。
           </p>
         </div>
 
         <div class="filter-tabs" id="toolFilters" role="tablist" aria-label="工具分类筛选">
           <button class="filter-btn active" data-category="all" type="button">全部 (9)</button>
-          <button class="filter-btn" data-category="transcript" type="button">📜 剧本考据 (4)</button>
-          <button class="filter-btn" data-category="asr" type="button">🎙️ 听音精校 (1)</button>
-          <button class="filter-btn" data-category="video" type="button">✂️ 视频剪辑 (4)</button>
+          <button class="filter-btn" data-category="transcript" type="button">剧本考据 (4)</button>
+          <button class="filter-btn" data-category="asr" type="button">听音精校 (1)</button>
+          <button class="filter-btn" data-category="video" type="button">视频剪辑 (4)</button>
         </div>
 
-        <div class="tools-grid" id="toolsGrid">
-          <!-- 由 main.js 渲染 -->
-        </div>
+        <div class="tools-grid" id="toolsGrid"></div>
       </div>
     </section>
 
-    <!-- 快速部署指南 -->
     <section class="section" id="quickstart">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">QUICK START</span>
-          <h2>在本地启动完整剪辑工作台</h2>
+          <h2>本地部署与运行</h2>
           <p>
-            本 <code>github.io</code> 页面用于在线展示项目架构与交互流程；如需连接本地电影库、Faster-Whisper 与 FFmpeg 进行真实剪辑，请按以下 4 步在本地启动服务。
+            需提前准备 Python 3.11+、FFmpeg/FFprobe 以及本地电影素材库，按以下步骤启动工作台服务。
           </p>
         </div>
 
@@ -449,10 +418,10 @@
             <div class="step-num">01</div>
             <div class="step-content">
               <div class="step-head">
-                <h3>克隆仓库并安装依赖</h3>
+                <h3>克隆代码并安装依赖</h3>
                 <button class="copy-btn" data-copy-target="cmd-install" type="button">复制</button>
               </div>
-              <p>需准备 Python 3.11+ 与已加入系统 PATH 的 FFmpeg / FFprobe（推荐 NVIDIA CUDA 环境以加速本地听音）。</p>
+              <p>如需在 NVIDIA CUDA 12 下加速本地听音，可额外安装 <code>nvidia-cublas-cu12</code> 与 <code>nvidia-cudnn-cu12</code>。</p>
               <pre class="code-block"><code id="cmd-install">git clone https://github.com/haihai666666/ReelCraft-Studio.git
 cd ReelCraft-Studio
 pip install -r requirements.txt</code></pre>
@@ -463,10 +432,10 @@ pip install -r requirements.txt</code></pre>
             <div class="step-num">02</div>
             <div class="step-content">
               <div class="step-head">
-                <h3>配置 <code>code/.env</code> 模型密钥</h3>
+                <h3>配置 <code>code/.env</code></h3>
                 <button class="copy-btn" data-copy-target="cmd-env" type="button">复制</button>
               </div>
-              <p>支持任意 OpenAI 兼容接口，可为考据员与剪辑师独立指定子模型，<code>.env</code> 已默认加入 <code>.gitignore</code>。</p>
+              <p>支持 OpenAI 兼容接口，可为考据与剪辑子智能体分别指定模型，留空则沿用主模型。</p>
               <pre class="code-block"><code id="cmd-env">SILICONFLOW_API_KEY=your_api_key_here
 SILICONFLOW_BASE_URL=https://api.siliconflow.cn/v1
 MODEL_NAME=deepseek-ai/DeepSeek-V3
@@ -480,15 +449,15 @@ WHISPER_MODEL_SIZE=medium</code></pre>
             <div class="step-num">03</div>
             <div class="step-content">
               <div class="step-head">
-                <h3>放入本地电影库与台词文本</h3>
+                <h3>准备本地素材目录</h3>
               </div>
-              <p>系统会自动按同名匹配视频与台词，无需手工注册数据库：</p>
+              <p>程序按文件名自动配对电影视频与台词文本：</p>
               <pre class="code-block"><code>data/
 ├── movie_data/
 │   └── 夏洛特烦恼.mp4       # 支持 .mp4 .mkv .mov .avi .flv
 ├── text_data/
-│   └── 夏洛特烦恼.txt       # 同名台词文本（容错解析时间戳与角色）
-└── output/                 # 自动生成 MP4 / GIF 成品目录</code></pre>
+│   └── 夏洛特烦恼.txt       # 同名台词文本
+└── output/                 # 剪辑成品输出目录</code></pre>
             </div>
           </article>
 
@@ -496,22 +465,13 @@ WHISPER_MODEL_SIZE=medium</code></pre>
             <div class="step-num">04</div>
             <div class="step-content">
               <div class="step-head">
-                <h3>启动 FastAPI 服务并打开工作台</h3>
+                <h3>启动 FastAPI 服务</h3>
                 <button class="copy-btn" data-copy-target="cmd-run" type="button">复制</button>
               </div>
-              <p>后端会自动挂载 <code>frontend/</code> 工作台与 <code>/media</code> 静态流，浏览器访问 <code>http://127.0.0.1:8000</code> 即可开剪。</p>
+              <p>服务会自动挂载前端工作台与媒体流接口，启动后访问 <code>http://127.0.0.1:8000</code>。</p>
               <pre class="code-block"><code id="cmd-run">uvicorn code.api_server:app --host 127.0.0.1 --port 8000 --reload</code></pre>
             </div>
           </article>
-        </div>
-
-        <div class="callout-box">
-          <div class="callout-icon">💡</div>
-          <div>
-            <strong>关于 <code>frontend/</code> 与 <code>docs/</code> 的分工：</strong>
-            <code>frontend/</code> 是由 FastAPI 托管的<strong>本地真实剪辑工作台</strong>（依赖 <code>/api/chat/stream</code> 与本地 FFmpeg）；
-            <code>docs/</code> 是当前你正在浏览的<strong>GitHub Pages 静态项目主页</strong>，二者共享品牌视觉，互不干扰。
-          </div>
         </div>
       </div>
     </section>
@@ -523,17 +483,16 @@ WHISPER_MODEL_SIZE=medium</code></pre>
         <img src="assets/logo.png" alt="ReelCraft Studio" />
         <div>
           <strong>ReelCraft Studio</strong>
-          <p>DeepAgents × LangGraph × Faster-Whisper × FFmpeg</p>
+          <p>DeepAgents · LangGraph · Faster-Whisper · FFmpeg</p>
         </div>
       </div>
 
       <div class="footer-links">
         <a href="#architecture">系统架构</a>
-        <a href="#demo">协作演示</a>
-        <a href="#storyboard">分镜时间轴</a>
+        <a href="#demo">执行流程</a>
+        <a href="#storyboard">分镜方案</a>
         <a href="#tools">工具链</a>
         <a
-          data-github-link
           href="https://github.com/haihai666666/ReelCraft-Studio"
           target="_blank"
           rel="noopener noreferrer"
