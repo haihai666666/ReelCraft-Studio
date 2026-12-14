@@ -12,7 +12,7 @@
 [![Faster-Whisper](https://img.shields.io/badge/ASR-Faster--Whisper-38bdf8)](#工具链)
 [![FFmpeg](https://img.shields.io/badge/Media-FFmpeg-a78bfa)](#工具链)
 
-[项目主页](https://haihai666666.github.io/ReelCraft-Studio/) · [系统架构](#系统架构) · [工具链](#工具链) · [快速开始](#快速开始) · [API 接口](#api-接口)
+[项目主页](https://haihai666666.github.io/ReelCraft-Studio/) · [成品示例](#剪辑成品示例) · [系统架构](#系统架构) · [工具链](#工具链) · [快速开始](#快速开始) · [API 接口](#api-接口)
 
 </div>
 
@@ -26,6 +26,18 @@ ReelCraft Studio 是一个面向本地电影素材库的智能剪辑工作台。
 - **方案先落盘再执行**：多片段混剪任务会先在虚拟工作区生成结构化 JSON 分镜方案（`/plans/*.json`），记录台词依据、边界核查和叠化时长公式，再交由剪辑子智能体执行。
 - **工具结构化容错**：所有 FFmpeg/FFprobe 工具统一返回 JSON 状态（`ok` 与错误信息），超长裁剪、越界或转场冲突时由执行端根据报错信息自动调整参数重试。
 - **Web 剪辑工作台**：后端使用 FastAPI + SSE 实时推送各角色思考、工具调用和新生成媒体，前端支持视频内嵌播放（HTTP Range 拖动）、成品画廊、分镜计划检视以及基于 SQLite 的多轮会话持久化。
+
+---
+
+## 剪辑成品示例
+
+### 1. 《夏洛特烦恼》王老师发火名场面混剪（MP4 · 16.5s）
+
+https://github.com/user-attachments/assets/1932b30e-8e07-451b-a934-6837397ddad5
+
+### 2. 《夏洛特烦恼》“马冬梅”经典梗表情包（GIF · 10.1s）
+
+![马冬梅经典梗表情包](docs/assets/demos/ma_dongmei_meme_v2.gif)
 
 ---
 
@@ -53,13 +65,14 @@ flowchart LR
 
 ### 角色分工与边界设计
 
-| 角色 | 模块 | 职责说明 |
-| :--- | :--- | :--- |
-| **主导演 (`Coordinator`)** | `code/movie_editor_agent/main_agent.py` | 意图分流（日常问答与上下文追问不调用工具）、任务拆解、`/plans/` 方案落盘与验收汇报 |
-| **剧本考据员 (`script-researcher`)** | `code/movie_editor_agent/subagents.py` | 全片大纲概览、关键词检索、上下文回溯与 `faster-whisper` 局部窗口词级精校，只考据不剪辑 |
-| **剪辑执行师 (`video-editor`)** | `code/movie_editor_agent/subagents.py` | 读取元信息，严格按精校时间表或计划文件执行裁剪、叠化拼接、GIF 导出，并处理异常重试 |
+| 角色                                 | 模块                                    | 职责说明                                                                               |
+| :----------------------------------- | :-------------------------------------- | :------------------------------------------------------------------------------------- |
+| **主导演 (`Coordinator`)**           | `code/movie_editor_agent/main_agent.py` | 意图分流（日常问答与上下文追问不调用工具）、任务拆解、`/plans/` 方案落盘与验收汇报     |
+| **剧本考据员 (`script-researcher`)** | `code/movie_editor_agent/subagents.py`  | 全片大纲概览、关键词检索、上下文回溯与 `faster-whisper` 局部窗口词级精校，只考据不剪辑 |
+| **剪辑执行师 (`video-editor`)**      | `code/movie_editor_agent/subagents.py`  | 读取元信息，严格按精校时间表或计划文件执行裁剪、叠化拼接、GIF 导出，并处理异常重试     |
 
 其他工程细节：
+
 - **多轮记忆持久化**：使用 LangGraph `SqliteSaver`（WAL 模式）保存会话快照，重启服务后仍可按 `thread_id` 恢复上下文并复用已精校的时间锚点。
 - **路径隔离与熔断**：DeepAgent 内置文件工具限定在虚拟工作区（`code/agent_workspace/`），视频输出强制做文件名清洗防止路径穿越；SSE 流式层对连续无效沙箱路径调用做了熔断保护。
 
@@ -98,17 +111,17 @@ ReelCraft-Studio/
 
 ## 工具链
 
-| 模块 | 工具 | 绑定角色 | 说明与限制 |
-| :--- | :--- | :--- | :--- |
-| `transcript_tools.py` | `list_movies` | 全部 | 扫描本地媒体库，返回已匹配的视频与台词清单 |
-| `transcript_tools.py` | `get_movie_outline` | `script-researcher` | 按每 10 分钟切片汇总高频说话人与代表台词，用于快速粗定位 |
-| `transcript_tools.py` | `search_dialogue` | `script-researcher` | 支持角色别名归一化与编码容错的台词关键词检索（带 mtime 缓存） |
-| `transcript_tools.py` | `get_dialogue_context` | `script-researcher` | 查看目标时间点前后连续对话及相邻场次间隔 |
-| `asr_tools.py` | `transcribe_audio_window` | `script-researcher` | 本地 `faster-whisper` 词级时间戳精校，按标点与 0.4s 停顿分句；单窗上限 120s，CUDA 优先并自动回退 CPU |
-| `video_tools.py` | `get_video_info` | `video-editor` | `ffprobe` 提取时长、分辨率、帧率与音视频编码 |
-| `video_tools.py` | `cut_video_clip` | `video-editor` | 单段 MP4 精准裁剪，单段上限 45s |
-| `video_tools.py` | `concat_video_clips` | `video-editor` | 多段素材拼接，支持 `xfade` 叠化转场与理论时长核算 |
-| `video_tools.py` | `export_gif` | `video-editor` | `palettegen` + `paletteuse` 两遍调色板 GIF 导出，单文件上限 15s |
+| 模块                  | 工具                      | 绑定角色            | 说明与限制                                                                                           |
+| :-------------------- | :------------------------ | :------------------ | :--------------------------------------------------------------------------------------------------- |
+| `transcript_tools.py` | `list_movies`             | 全部                | 扫描本地媒体库，返回已匹配的视频与台词清单                                                           |
+| `transcript_tools.py` | `get_movie_outline`       | `script-researcher` | 按每 10 分钟切片汇总高频说话人与代表台词，用于快速粗定位                                             |
+| `transcript_tools.py` | `search_dialogue`         | `script-researcher` | 支持角色别名归一化与编码容错的台词关键词检索（带 mtime 缓存）                                        |
+| `transcript_tools.py` | `get_dialogue_context`    | `script-researcher` | 查看目标时间点前后连续对话及相邻场次间隔                                                             |
+| `asr_tools.py`        | `transcribe_audio_window` | `script-researcher` | 本地 `faster-whisper` 词级时间戳精校，按标点与 0.4s 停顿分句；单窗上限 120s，CUDA 优先并自动回退 CPU |
+| `video_tools.py`      | `get_video_info`          | `video-editor`      | `ffprobe` 提取时长、分辨率、帧率与音视频编码                                                         |
+| `video_tools.py`      | `cut_video_clip`          | `video-editor`      | 单段 MP4 精准裁剪，单段上限 45s                                                                      |
+| `video_tools.py`      | `concat_video_clips`      | `video-editor`      | 多段素材拼接，支持 `xfade` 叠化转场与理论时长核算                                                    |
+| `video_tools.py`      | `export_gif`              | `video-editor`      | `palettegen` + `paletteuse` 两遍调色板 GIF 导出，单文件上限 15s                                      |
 
 ---
 
@@ -172,12 +185,12 @@ uvicorn code.api_server:app --host 127.0.0.1 --port 8000 --reload
 
 ## API 接口
 
-| 方法 | 路径 | 说明 |
-| :--- | :--- | :--- |
-| `GET` | `/api/health` | 服务健康检查 |
-| `GET` | `/api/movies` | 本地媒体库列表与台词统计 |
-| `GET` | `/api/outputs` | `data/output/` 下的 MP4 / GIF 成品列表 |
-| `GET` | `/api/plans` | `code/agent_workspace/plans/` 下的剪辑计划列表 |
-| `GET` | `/api/download/{filename}` | 成品文件下载 |
-| `POST` | `/api/chat/stream` | SSE 流式对话接口（推送 `status` / `thought` / `tool_call` / `tool_result` / `media_created` / `plan_updated` / `done`） |
-| `GET` | `/media/{filename}` | 静态媒体访问（支持 HTTP Range 拖动） |
+| 方法   | 路径                       | 说明                                                                                                                    |
+| :----- | :------------------------- | :---------------------------------------------------------------------------------------------------------------------- |
+| `GET`  | `/api/health`              | 服务健康检查                                                                                                            |
+| `GET`  | `/api/movies`              | 本地媒体库列表与台词统计                                                                                                |
+| `GET`  | `/api/outputs`             | `data/output/` 下的 MP4 / GIF 成品列表                                                                                  |
+| `GET`  | `/api/plans`               | `code/agent_workspace/plans/` 下的剪辑计划列表                                                                          |
+| `GET`  | `/api/download/{filename}` | 成品文件下载                                                                                                            |
+| `POST` | `/api/chat/stream`         | SSE 流式对话接口（推送 `status` / `thought` / `tool_call` / `tool_result` / `media_created` / `plan_updated` / `done`） |
+| `GET`  | `/media/{filename}`        | 静态媒体访问（支持 HTTP Range 拖动）                                                                                    |

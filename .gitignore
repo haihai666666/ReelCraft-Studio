@@ -48,3 +48,6 @@ desktop.ini
 .vscode/
 .idea/
 *.log
+
+## agent工作残留
+/code/agent_workspace/plans/

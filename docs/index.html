@@ -27,6 +27,7 @@
       </a>
 
       <nav class="nav-links" id="navLinks" aria-label="主导航">
+        <a href="#showcase">剪辑成品</a>
         <a href="#architecture">系统架构</a>
         <a href="#demo">执行流程</a>
         <a href="#storyboard">分镜方案</a>
@@ -85,7 +86,7 @@
           </p>
 
           <div class="hero-cta">
-            <a class="btn btn-primary" href="#demo">查看执行流程</a>
+            <a class="btn btn-primary" href="#showcase">观看剪辑成品</a>
             <a class="btn btn-secondary" href="#quickstart">本地部署指南</a>
             <a
               class="btn btn-ghost"
@@ -194,6 +195,70 @@
             <div class="metric-value">SQLite WAL</div>
             <div class="metric-label">LangGraph 持久化多轮会话与锚点复用</div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="showcase">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">OUTPUT SAMPLES</span>
+          <h2>剪辑成品样例</h2>
+          <p>
+            以下 MP4 混剪与 GIF 均由本地工作台根据自然语言指令自动完成台词定位、词级听音精校与 FFmpeg 渲染导出。
+          </p>
+        </div>
+
+        <div class="showcase-grid">
+          <article class="sample-card">
+            <div class="sample-head">
+              <div>
+                <h3>《夏洛特烦恼》王老师发火名场面混剪</h3>
+                <p class="sample-sub">多片段检索定位 + 听音边界对齐 + 叠化转场拼接</p>
+              </div>
+              <span class="sample-badge video">MP4 · 16.5s</span>
+            </div>
+
+            <div class="media-frame">
+              <video
+                controls
+                playsinline
+                preload="metadata"
+                poster="assets/demos/wang_teacher_poster.jpg"
+              >
+                <source src="assets/demos/wang_teacher_rage_mixcut.mp4" type="video/mp4" />
+                当前浏览器不支持 HTML5 视频播放。
+              </video>
+            </div>
+
+            <div class="sample-foot">
+              <span class="mono">wang_teacher_rage_mixcut.mp4</span>
+              <span class="mono">1920×864 · H.264/AAC · 5.8 MB</span>
+            </div>
+          </article>
+
+          <article class="sample-card">
+            <div class="sample-head">
+              <div>
+                <h3>《夏洛特烦恼》“马冬梅”经典梗表情包</h3>
+                <p class="sample-sub">Faster-Whisper 局部重听校对笑点边界 + 双遍调色板 GIF 导出</p>
+              </div>
+              <span class="sample-badge gif">GIF · 10.1s</span>
+            </div>
+
+            <div class="media-frame media-frame-gif">
+              <img
+                src="assets/demos/ma_dongmei_meme_v2.gif"
+                alt="《夏洛特烦恼》马冬梅经典梗动图"
+                loading="lazy"
+              />
+            </div>
+
+            <div class="sample-foot">
+              <span class="mono">ma_dongmei_meme_v2.gif</span>
+              <span class="mono">480×216 · 10 fps · 6.0 MB</span>
+            </div>
+          </article>
         </div>
       </div>
     </section>
@@ -488,6 +553,7 @@ WHISPER_MODEL_SIZE=medium</code></pre>
       </div>
 
       <div class="footer-links">
+        <a href="#showcase">剪辑成品</a>
         <a href="#architecture">系统架构</a>
         <a href="#demo">执行流程</a>
         <a href="#storyboard">分镜方案</a>
