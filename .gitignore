@@ -51,3 +51,6 @@ desktop.ini
 
 ## agent工作残留
 /code/agent_workspace/plans/
+
+## 测试notebook文件
+*.ipynb
