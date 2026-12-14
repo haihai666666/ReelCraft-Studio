@@ -1,0 +1,27 @@
+# =========================================================
+# ReelCraft Studio — Python 依赖清单
+# 系统级前置依赖（需单独安装并加入 PATH）：ffmpeg / ffprobe
+# =========================================================
+
+# 多智能体框架与 LLM 编排
+deepagents>=0.4.0
+langchain-openai>=0.3.0
+langchain-core>=0.3.0
+langgraph>=0.3.0
+langgraph-checkpoint-sqlite>=2.0.0
+openai>=1.0.0
+
+# Web 后端与 SSE 流式服务 (code/api_server.py)
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.0.0
+python-dotenv>=1.0.0
+
+# 本地高精度语音听音精校 (code/movie_editor_agent/tools/asr_tools.py)
+faster-whisper>=1.0.0
+numpy>=1.24.0
+
+# 可选：NVIDIA GPU CUDA 12 加速（Windows 下供 CTranslate2 加载 cublas64_12.dll / cudnn）
+# 如需启用 GPU 听音精校，请取消下面两行注释后安装：
+# nvidia-cublas-cu12
+# nvidia-cudnn-cu12
