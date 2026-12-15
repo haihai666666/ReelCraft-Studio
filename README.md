@@ -39,7 +39,9 @@ ReelCraft Studio 是一个面向本地电影素材库的智能剪辑工作台。
 
 ![分镜计划检视弹窗](docs/assets/screenshots/workbench-plan.png)
 
-> 完整 2 分钟端到端操作录屏可在 [项目主页工作台实景](https://haihai666666.github.io/ReelCraft-Studio/#workbench) 在线观看。
+### 完整操作录屏（2 分钟端到端演示）
+
+https://github.com/user-attachments/assets/febba0dd-a76e-400e-a6f4-5124fc0c139c
 
 ---
 
