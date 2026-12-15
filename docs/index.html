@@ -27,6 +27,7 @@
       </a>
 
       <nav class="nav-links" id="navLinks" aria-label="主导航">
+        <a href="#workbench">工作台实景</a>
         <a href="#showcase">剪辑成品</a>
         <a href="#architecture">系统架构</a>
         <a href="#demo">执行流程</a>
@@ -199,7 +200,88 @@
       </div>
     </section>
 
-    <section class="section section-alt" id="showcase">
+    <section class="section section-alt" id="workbench">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">WEB WORKBENCH</span>
+          <h2>Web 工作台实景与操作演示</h2>
+          <p>
+            基于 FastAPI + SSE 驱动的三栏暗黑剪辑台：左侧管理会话与本地电影库，中间实时展示多智能体工具调用与内嵌视频播放，右侧汇总成品画廊与分镜计划。
+          </p>
+        </div>
+
+        <div class="wb-shell">
+          <div class="wb-bar">
+            <div class="window-dots" aria-hidden="true">
+              <span></span><span></span><span></span>
+            </div>
+            <div class="wb-tabs" id="wbTabs" role="tablist" aria-label="工作台预览切换">
+              <button class="wb-tab active" data-wb-tab="main" type="button" role="tab" aria-selected="true">
+                工作台主界面
+              </button>
+              <button class="wb-tab" data-wb-tab="plan" type="button" role="tab" aria-selected="false">
+                分镜计划弹窗
+              </button>
+              <button class="wb-tab" data-wb-tab="video" type="button" role="tab" aria-selected="false">
+                完整操作录屏 · 02:00
+              </button>
+            </div>
+            <span class="wb-hint" id="wbHint">点击截图可放大查看</span>
+          </div>
+
+          <div class="wb-stage">
+            <div class="wb-pane active" id="wbPaneMain">
+              <div class="wb-img-wrap">
+                <img
+                  src="assets/screenshots/workbench-main.png"
+                  alt="ReelCraft Studio 三栏 Web 工作台主界面"
+                  data-zoomable
+                />
+              </div>
+              <div class="wb-caption">
+                <strong>三栏剪辑工作台</strong>
+                <span>左侧自动扫描本地电影与台词条数并管理多轮会话，中央提供自然语言输入与快捷模板，右侧实时更新 MP4/GIF 成品画廊。</span>
+              </div>
+            </div>
+
+            <div class="wb-pane" id="wbPanePlan">
+              <div class="wb-img-wrap">
+                <img
+                  src="assets/screenshots/workbench-plan.png"
+                  alt="ReelCraft Studio 分镜计划检视弹窗"
+                  data-zoomable
+                />
+              </div>
+              <div class="wb-caption">
+                <strong>分镜计划检视弹窗（wang_teacher_rage_mixcut_plan.json）</strong>
+                <span>展示每段经 Faster-Whisper 词级精校后的入出点秒数与静音边界核查记录，并支持一键切换原始 JSON 视图。</span>
+              </div>
+            </div>
+
+            <div class="wb-pane" id="wbPaneVideo">
+              <div class="wb-video-wrap">
+                <video
+                  id="workbenchDemoVideo"
+                  controls
+                  playsinline
+                  preload="metadata"
+                  poster="assets/screenshots/workbench-demo-poster.jpg"
+                >
+                  <source src="assets/screenshots/workbench-demo.mp4" type="video/mp4" />
+                  当前浏览器不支持 HTML5 视频播放。
+                </video>
+              </div>
+              <div class="wb-caption">
+                <strong>端到端工作台操作录屏（02:00 · 含原声）</strong>
+                <span>完整演示会话切换、39 步多智能体工具调用日志回溯、内嵌成品影院播放以及分镜计划弹窗检视。</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="showcase">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">OUTPUT SAMPLES</span>
@@ -263,7 +345,7 @@
       </div>
     </section>
 
-    <section class="section" id="architecture">
+    <section class="section section-alt" id="architecture">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">ARCHITECTURE</span>
@@ -366,7 +448,7 @@
       </div>
     </section>
 
-    <section class="section section-alt" id="demo">
+    <section class="section" id="demo">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">WORKFLOW TRACE</span>
@@ -399,7 +481,7 @@
       </div>
     </section>
 
-    <section class="section" id="storyboard">
+    <section class="section section-alt" id="storyboard">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">STORYBOARD PLAN</span>
@@ -447,7 +529,7 @@
       </div>
     </section>
 
-    <section class="section section-alt" id="tools">
+    <section class="section" id="tools">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">TOOLCHAIN</span>
@@ -468,7 +550,7 @@
       </div>
     </section>
 
-    <section class="section" id="quickstart">
+    <section class="section section-alt" id="quickstart">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">QUICK START</span>
@@ -553,6 +635,7 @@ WHISPER_MODEL_SIZE=medium</code></pre>
       </div>
 
       <div class="footer-links">
+        <a href="#workbench">工作台实景</a>
         <a href="#showcase">剪辑成品</a>
         <a href="#architecture">系统架构</a>
         <a href="#demo">执行流程</a>
@@ -568,6 +651,15 @@ WHISPER_MODEL_SIZE=medium</code></pre>
       </div>
     </div>
   </footer>
+
+  <!-- 截图放大灯箱 -->
+  <div class="lightbox hidden" id="imageLightbox" role="dialog" aria-modal="true" aria-label="截图放大预览">
+    <button class="lightbox-close" id="btnCloseLightbox" type="button" aria-label="关闭预览">✕</button>
+    <figure class="lightbox-figure">
+      <img id="lightboxImg" src="" alt="" />
+      <figcaption id="lightboxCaption"></figcaption>
+    </figure>
+  </div>
 
   <script src="main.js"></script>
 </body>

@@ -586,7 +586,75 @@ function initMobileMenu() {
   });
 }
 
+/* =========================================================
+   工作台截图切换与大图灯箱
+   ========================================================= */
+function initWorkbenchPreview() {
+  const paneMap = {
+    main: document.getElementById("wbPaneMain"),
+    plan: document.getElementById("wbPanePlan"),
+    video: document.getElementById("wbPaneVideo"),
+  };
+  const hintEl = document.getElementById("wbHint");
+  const demoVideo = document.getElementById("workbenchDemoVideo");
+
+  document.querySelectorAll(".wb-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.wbTab;
+      document.querySelectorAll(".wb-tab").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+
+      Object.entries(paneMap).forEach(([key, pane]) => {
+        if (pane) pane.classList.toggle("active", key === target);
+      });
+
+      if (target !== "video" && demoVideo && !demoVideo.paused) {
+        demoVideo.pause();
+      }
+      if (hintEl) {
+        hintEl.textContent = target === "video" ? "含原声 · 支持进度拖动" : "点击截图可放大查看";
+      }
+    });
+  });
+
+  const lightbox = document.getElementById("imageLightbox");
+  const lightboxImg = document.getElementById("lightboxImg");
+  const lightboxCaption = document.getElementById("lightboxCaption");
+  const btnClose = document.getElementById("btnCloseLightbox");
+
+  if (!lightbox || !lightboxImg) return;
+
+  const closeLightbox = () => {
+    lightbox.classList.add("hidden");
+    document.body.style.overflow = "";
+  };
+
+  document.querySelectorAll("[data-zoomable]").forEach((img) => {
+    img.addEventListener("click", () => {
+      lightboxImg.src = img.getAttribute("src") || "";
+      lightboxImg.alt = img.getAttribute("alt") || "";
+      if (lightboxCaption) lightboxCaption.textContent = img.getAttribute("alt") || "";
+      lightbox.classList.remove("hidden");
+      document.body.style.overflow = "hidden";
+    });
+  });
+
+  if (btnClose) btnClose.addEventListener("click", closeLightbox);
+  lightbox.addEventListener("click", (e) => {
+    if (e.target === lightbox) closeLightbox();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !lightbox.classList.contains("hidden")) {
+      closeLightbox();
+    }
+  });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
+  initWorkbenchPreview();
   initDemoSection();
   initStoryboardSection();
   initToolsSection();
