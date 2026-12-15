@@ -12,7 +12,7 @@
 [![Faster-Whisper](https://img.shields.io/badge/ASR-Faster--Whisper-38bdf8)](#工具链)
 [![FFmpeg](https://img.shields.io/badge/Media-FFmpeg-a78bfa)](#工具链)
 
-[项目主页](https://haihai666666.github.io/ReelCraft-Studio/) · [成品示例](#剪辑成品示例) · [系统架构](#系统架构) · [工具链](#工具链) · [快速开始](#快速开始) · [API 接口](#api-接口)
+[项目主页](https://haihai666666.github.io/ReelCraft-Studio/) · [工作台界面](#工作台界面) · [成品示例](#剪辑成品示例) · [系统架构](#系统架构) · [工具链](#工具链) · [快速开始](#快速开始) · [API 接口](#api-接口)
 
 </div>
 
@@ -26,6 +26,20 @@ ReelCraft Studio 是一个面向本地电影素材库的智能剪辑工作台。
 - **方案先落盘再执行**：多片段混剪任务会先在虚拟工作区生成结构化 JSON 分镜方案（`/plans/*.json`），记录台词依据、边界核查和叠化时长公式，再交由剪辑子智能体执行。
 - **工具结构化容错**：所有 FFmpeg/FFprobe 工具统一返回 JSON 状态（`ok` 与错误信息），超长裁剪、越界或转场冲突时由执行端根据报错信息自动调整参数重试。
 - **Web 剪辑工作台**：后端使用 FastAPI + SSE 实时推送各角色思考、工具调用和新生成媒体，前端支持视频内嵌播放（HTTP Range 拖动）、成品画廊、分镜计划检视以及基于 SQLite 的多轮会话持久化。
+
+---
+
+## 工作台界面
+
+### 主工作台（会话管理 · 本地电影库 · 成品画廊）
+
+![ReelCraft Studio 工作台主界面](docs/assets/screenshots/workbench-main.png)
+
+### 分镜计划检视（词级听音精校边界核查）
+
+![分镜计划检视弹窗](docs/assets/screenshots/workbench-plan.png)
+
+> 完整 2 分钟端到端操作录屏可在 [项目主页工作台实景](https://haihai666666.github.io/ReelCraft-Studio/#workbench) 在线观看。
 
 ---
 
