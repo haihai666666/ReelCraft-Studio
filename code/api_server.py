@@ -53,9 +53,24 @@ SCRIPT_TOOLS = {
     "search_dialogue",
     "get_dialogue_context",
     "transcribe_audio_window",
+    "list_indexed_movies",
+    "semantic_search_lines",
+    "get_indexed_line_context",
+    "save_mashup_plan",
 }
-VIDEO_TOOLS = {"get_video_info", "cut_video_clip", "concat_video_clips", "export_gif"}
-MEDIA_PRODUCER_TOOLS = {"cut_video_clip", "concat_video_clips", "export_gif"}
+VIDEO_TOOLS = {
+    "get_video_info",
+    "cut_video_clip",
+    "concat_video_clips",
+    "render_mashup_clips",
+    "export_gif",
+}
+MEDIA_PRODUCER_TOOLS = {
+    "cut_video_clip",
+    "concat_video_clips",
+    "render_mashup_clips",
+    "export_gif",
+}
 
 ACTOR_LABELS = {
     "coordinator": "🎬 主导演",

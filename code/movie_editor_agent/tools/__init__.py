@@ -14,8 +14,15 @@ from movie_editor_agent.tools.video_tools import (
     cut_video_clip,
     export_gif,
     get_video_info,
+    render_mashup_clips,
 )
 from movie_editor_agent.tools.asr_tools import transcribe_audio_window
+from movie_editor_agent.tools.mashup_search_tools import (
+    get_indexed_line_context,
+    list_indexed_movies,
+    save_mashup_plan,
+    semantic_search_lines,
+)
 
 __all__ = [
     "list_movies",
@@ -26,5 +33,10 @@ __all__ = [
     "cut_video_clip",
     "concat_video_clips",
     "export_gif",
+    "render_mashup_clips",
     "transcribe_audio_window",
+    "list_indexed_movies",
+    "semantic_search_lines",
+    "get_indexed_line_context",
+    "save_mashup_plan",
 ]

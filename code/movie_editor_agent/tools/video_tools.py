@@ -5,10 +5,15 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-
+import tempfile
 from langchain_core.tools import tool
 
-from movie_editor_agent.config import OUTPUT_DIR, ensure_directories, resolve_movie
+from movie_editor_agent.config import (
+    OUTPUT_DIR,
+    WORKSPACE_DIR,
+    ensure_directories,
+    resolve_movie,
+)
 
 MAX_CLIP_SECONDS = 45.0  # 单次裁剪时长上限（秒）
 MAX_GIF_SECONDS = 15.0  # 单次动图时长上限（秒）
@@ -531,6 +536,221 @@ def export_gif(
             "duration_sec": dur,
             "width": safe_w,
             "fps": safe_fps,
+            "file_size_kb": round(out_path.stat().st_size / 1024, 1),
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@tool
+def render_mashup_clips(
+    clips: list[dict] | None = None,
+    output_filename: str = "mashup_dialogue.mp4",
+    pad_before: float = 0.08,
+    pad_after: float = 0.12,
+    plan_filename: str = "",
+) -> str:
+    """将多部不同电影的短台词片段一步到位渲染成【0秒极速硬切】的隔剧对话混剪视频。
+    自动完成：满屏 16:9 (1280x720) 无黑边统一画幅、loudnorm 人声响度统一、20ms 音频防爆音微淡化、自动清理临时文件。
+    强烈推荐直接传入已校验落盘的 `plan_filename`（如 "cross_movie_argue.json"），无需手动复制冗长的 clips 列表！
+
+    Args:
+        clips: 可选，手动传入片段列表（至少 2 段），每项需含 movie_name、start_sec、end_sec；若已提供 plan_filename 可省略。
+        output_filename: 成片文件名，例如 "cross_movie_argue.mp4"。
+        pad_before: 每句开头前保留的极短缓冲秒数（0.0~0.5，默认 0.08 秒）。
+        pad_after: 每句结尾后保留的极短缓冲秒数（0.0~0.5，默认 0.12 秒）。
+        plan_filename: 推荐！/plans/ 目录下的混剪计划文件名（如 "cross_movie_argue.json" 或 "/plans/cross_movie_argue.json"），工具会直接从磁盘完整读取，避免大文件截断或抄错秒数。
+    """
+    resolved_clips = clips
+    if plan_filename and plan_filename.strip():
+        cleaned = plan_filename.strip().replace("\\", "/")
+        for prefix in ("/plans/", "plans/"):
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix) :]
+        plan_path = WORKSPACE_DIR / "plans" / Path(cleaned).name
+        if not plan_path.exists():
+            return json.dumps(
+                {"ok": False, "error": f"未找到剪辑方案文件: /plans/{plan_path.name}"},
+                ensure_ascii=False,
+            )
+        try:
+            plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+        except Exception as e:
+            return json.dumps(
+                {"ok": False, "error": f"解析计划文件失败: {e}"},
+                ensure_ascii=False,
+            )
+        resolved_clips = plan_data.get("clips") or plan_data.get("segments")
+        assembly = plan_data.get("assembly") or {}
+        if isinstance(assembly, dict):
+            if "pad_before" in assembly and pad_before == 0.08:
+                pad_before = float(assembly["pad_before"])
+            if "pad_after" in assembly and pad_after == 0.12:
+                pad_after = float(assembly["pad_after"])
+        if (not output_filename or output_filename == "mashup_dialogue.mp4") and plan_data.get("final_output"):
+            output_filename = str(plan_data["final_output"])
+
+    if not isinstance(resolved_clips, list) or len(resolved_clips) < 2:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": "未提供有效的 clips 列表（至少需要 2 个片段），请传入 plan_filename 或 clips。",
+            },
+            ensure_ascii=False,
+        )
+
+    clips = resolved_clips
+
+    safe_pad_b = max(0.0, min(0.5, float(pad_before)))
+    safe_pad_a = max(0.0, min(0.5, float(pad_after)))
+    out_path = _safe_output_path(output_filename, "mashup_dialogue", ".mp4")
+
+    # 1. 预先校验全部片段的电影路径与时间边界
+    validated = []
+    duration_cache: dict[str, float] = {}
+    for idx, c in enumerate(clips):
+        try:
+            m_name, v_path = _resolve_video_path(str(c["movie_name"]))
+            s_sec = float(c["start_sec"])
+            e_sec = float(c["end_sec"])
+        except Exception as e:
+            return json.dumps(
+                {"ok": False, "error": f"第 {idx + 1} 段参数异常: {e}"},
+                ensure_ascii=False,
+            )
+
+        if m_name not in duration_cache:
+            duration_cache[m_name] = _probe_summary(v_path)["duration_sec"]
+        total_dur = duration_cache[m_name]
+
+        cut_start = max(0.0, s_sec - safe_pad_b)
+        cut_end = min(total_dur, e_sec + safe_pad_a)
+        seg_dur = round(cut_end - cut_start, 3)
+        if seg_dur <= 0.15 or seg_dur > 15.0:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"第 {idx + 1} 段《{m_name}》时长 {seg_dur}s 不合理（应在 0.15~15s 之间）。",
+                },
+                ensure_ascii=False,
+            )
+        validated.append((m_name, v_path, cut_start, seg_dur))
+
+    # 2. 在临时目录逐段标准化（满屏 16:9 + loudnorm 响度统一 + 20ms 防爆音）再无损硬切拼接
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        seg_files: list[Path] = []
+
+        for idx, (m_name, v_path, cut_start, seg_dur) in enumerate(validated):
+            seg_out = tmp_path / f"seg_{idx:03d}.mp4"
+            fade_d = min(0.02, seg_dur / 4.0)
+            fade_out_st = max(0.0, seg_dur - fade_d)
+
+            vf = (
+                "scale=1280:720:force_original_aspect_ratio=increase,"
+                "crop=1280:720,setsar=1,fps=25,format=yuv420p"
+            )
+            af = (
+                f"aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"loudnorm=I=-16:TP=-1.5:LRA=11,"
+                f"afade=t=in:st=0:d={fade_d:.3f},"
+                f"afade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}"
+            )
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                f"{cut_start:.3f}",
+                "-t",
+                f"{seg_dur:.3f}",
+                "-i",
+                str(v_path),
+                "-vf",
+                vf,
+                "-af",
+                af,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "22",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-video_track_timescale",
+                "25000",
+                str(seg_out),
+            ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=90,
+            )
+            if proc.returncode != 0 or not seg_out.exists():
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"第 {idx + 1} 段《{m_name}》渲染失败",
+                        "stderr_tail": proc.stderr[-400:],
+                    },
+                    ensure_ascii=False,
+                )
+            seg_files.append(seg_out)
+
+        # 3. 写入 concat 清单，0 秒硬切无损合并
+        concat_txt = tmp_path / "list.txt"
+        concat_txt.write_text(
+            "\n".join(f"file '{p.name}'" for p in seg_files),
+            encoding="utf-8",
+        )
+        merge_cmd = [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_txt),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ]
+        proc = subprocess.run(
+            merge_cmd,
+            cwd=tmp_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=90,
+        )
+        if proc.returncode != 0 or not out_path.exists():
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "多段硬切合并失败",
+                    "stderr_tail": proc.stderr[-400:],
+                },
+                ensure_ascii=False,
+            )
+
+    actual_dur = round(_probe_summary(out_path)["duration_sec"], 2)
+    return json.dumps(
+        {
+            "ok": True,
+            "output_filename": out_path.name,
+            "output_path": str(out_path),
+            "clip_count": len(validated),
+            "actual_duration_sec": actual_dur,
             "file_size_kb": round(out_path.stat().st_size / 1024, 1),
         },
         ensure_ascii=False,

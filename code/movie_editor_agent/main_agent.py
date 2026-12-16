@@ -1,6 +1,7 @@
 """主智能体-DeepAgent组装并设置流式观测"""
 
 from __future__ import annotations
+import os
 from typing import Any
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
@@ -36,6 +37,10 @@ COORDINATOR_SYSTEM_PROMPT = """你是影视剪辑智能体团队的【总导演 
 4. 【委派剪辑】确认考据区间边界干净、台词完整后，调用 task 工具委派 `video-editor` 严格按验证后的精确起止秒数执行裁剪/拼接/动图制作：
    - **单一明确区间**：派单时只下发**唯一确定的最终 `start_sec` 与 `end_sec`**（不要同时写两个区间或夹带上一轮的旧子区间让剪辑师二选一，只要未超工具硬上限就不要擅自截短）。
    - **MP4 ⇄ GIF 同区间直出**：若用户要求“把刚才的 MP4 转成 GIF”或“按刚才的 MP4 重新生成 GIF”，严禁把 `data/output/*.mp4` 当成电影名传给工具；直接复用**原电影名 + 该 MP4 完全相同的 `[start_sec, end_sec]`**（≤ 15 秒时完整导出）调用 `export_gif`，并换用新文件名避免覆盖旧图。
+   - **多电影隔剧对话 / 台词衔接混剪（一次性派单 + 严格质检！）**：
+     1. 委派 `script-researcher` 时，**第一次派单就必须写清完整目标**：主题风格、目标时长区间（`target_min_sec` 与 `target_max_sec`）、计划文件名（如 `cross_movie_argue.json`）及预期输出名（如 `cross_movie_argue.mp4`），并明确要求其**一次性编排完整剧本并调用 `save_mashup_plan` 校验落盘**（严禁分多次“先找 6 句、再补 2 句”挤牙膏！若用户同时写了“20~30秒”和较少句数，由于单句均长约 1.3~2.0s，直接向考据员注明**以凑足目标时长优先**，通常需 12~16 句）。
+     2. 收到考据员汇报的 `script_preview` 后，主导演亲自通读整段对白做最终导演把关：确认每句通顺完整、真的符合用户主题且前后句逻辑接得住话茬。若某几句明显出戏或接不上，**最多打回 `script-researcher` 修改 1 次**（并在派单中精确指出要替换哪几句、换成什么口语方向，同时附上已有台词清单，避免重头再查）。
+     3. 质检通过后，直接委派 `video-editor` 调用 `render_mashup_clips(plan_filename="xxx.json", output_filename="xxx.mp4")` 一步硬切出片，无需再让任何智能体去 `read_file` 读 JSON。
 5. 【验收交付】确认子智能体返回全部 `ok=true` 后，向用户给出清晰、诚实的最终汇报（包含最终文件路径、实际时长、所用片段时间锚点）。
 
 【子智能体委派铁律（必须严格遵守）】
@@ -83,10 +88,22 @@ def create_movie_editor_agent():
     conn = sqlite3.connect(str(db_path), check_same_thread=False)
     checkpointer = SqliteSaver(conn)
     checkpointer.setup()
+    coord_thinking = os.getenv("COORDINATOR_ENABLE_THINKING", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    coord_budget = (
+        int(os.getenv("COORDINATOR_THINKING_BUDGET", "2048"))
+        if coord_thinking
+        else None
+    )
     agent = create_deep_agent(
         model=build_chat_model(
-            temperature=0.2,
-            enable_thinking=False,
+            temperature=None if coord_thinking else 0.2,
+            enable_thinking=coord_thinking,
+            thinking_budget=coord_budget,
             max_tokens=8192,
         ),
         tools=[list_movies],

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from dotenv import load_dotenv
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
 from pydantic import PrivateAttr
@@ -179,6 +180,79 @@ class SiliconFlowChatOpenAI(ChatOpenAI):
                     msg.additional_kwargs["reasoning_content"] = reasoning_delta
 
         return generation_chunk
+
+    def _create_chat_result(
+        self,
+        response: Any,
+        generation_info: dict | None = None,
+    ) -> Any:
+        result = super()._create_chat_result(response, generation_info)
+        try:
+            choices = (
+                response.get("choices")
+                if isinstance(response, dict)
+                else getattr(response, "choices", None)
+            )
+            if choices and result and getattr(result, "generations", None):
+                for choice, gen in zip(choices, result.generations):
+                    msg_obj = (
+                        choice.get("message")
+                        if isinstance(choice, dict)
+                        else getattr(choice, "message", None)
+                    )
+                    rc = None
+                    if isinstance(msg_obj, dict):
+                        rc = msg_obj.get("reasoning_content") or msg_obj.get("reasoning")
+                    elif msg_obj is not None:
+                        rc = getattr(msg_obj, "reasoning_content", None)
+                        if not rc:
+                            extra = getattr(msg_obj, "model_extra", None) or {}
+                            if isinstance(extra, dict):
+                                rc = extra.get("reasoning_content") or extra.get("reasoning")
+                    if isinstance(rc, str) and rc:
+                        if isinstance(gen.message.additional_kwargs, dict):
+                            gen.message.additional_kwargs.setdefault("reasoning_content", rc)
+        except Exception:
+            pass
+        return result
+
+    def _get_request_payload(
+        self,
+        input_: Any,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict:
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        try:
+            messages = self._convert_input(input_).to_messages()
+        except Exception:
+            return payload
+
+        payload_msgs = payload.get("messages")
+        if not isinstance(payload_msgs, list) or len(payload_msgs) != len(messages):
+            return payload
+
+        # 仅在当前最新一轮用户对话内回传 assistant 的 reasoning_content，
+        # 既满足 DeepSeek-V3.2 / SiliconFlow 思考+工具调用的连续性协议，又避免历史轮次浪费上下文
+        last_human_idx = -1
+        for idx, m in enumerate(messages):
+            if isinstance(m, HumanMessage):
+                last_human_idx = idx
+
+        for idx in range(last_human_idx + 1, len(messages)):
+            src_msg = messages[idx]
+            p_msg = payload_msgs[idx]
+            if (
+                isinstance(src_msg, AIMessage)
+                and isinstance(p_msg, dict)
+                and p_msg.get("role") == "assistant"
+            ):
+                rc = (src_msg.additional_kwargs or {}).get("reasoning_content")
+                if isinstance(rc, str) and rc:
+                    p_msg["reasoning_content"] = rc
+
+        return payload
 
 
 _SILICONFLOW_THINKING_MODEL_MARKERS = (
