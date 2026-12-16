@@ -462,25 +462,47 @@ function buildTraceStepHtml(step) {
 
   if (step.kind === "tool_call") {
     const argsStr = typeof step.args === "string" ? step.args : JSON.stringify(step.args ?? {}, null, 2);
+    const durStr = step.duration_sec != null ? ` · ${step.duration_sec}s` : "";
+    let statusBadge = "";
+    if (step.status === "running") {
+      statusBadge = `<span class="tool-status-pill running"><span class="mini-spinner"></span>执行中</span>`;
+    } else if (step.status === "ok") {
+      statusBadge = `<span class="tool-status-pill ok">✓ OK${escapeHtml(durStr)}</span>`;
+    } else if (step.status === "fail") {
+      statusBadge = `<span class="tool-status-pill fail">✕ FAIL${escapeHtml(durStr)}</span>`;
+    } else if (step.status === "done") {
+      statusBadge = `<span class="tool-status-pill ok">✓ 完成${escapeHtml(durStr)}</span>`;
+    }
+
+    const tcAttr = step.tool_call_id ? ` data-tool-call-id="${escapeHtml(step.tool_call_id)}"` : "";
     return `
-      <div class="trace-step ${escapeHtml(actor)}">
+      <div class="trace-step ${escapeHtml(actor)} ${step.status === "running" ? "is-running" : ""}"${tcAttr}>
         <span class="actor-chip ${escapeHtml(actor)}">${escapeHtml(label)}</span>
         <div class="trace-step-content">
           <div class="trace-tool-line">
             <span>🔧 调用工具</span>
             <span class="tool-name-tag">${escapeHtml(step.tool_name)}</span>
+            ${statusBadge}
           </div>
           ${argsStr && argsStr !== "{}" ? `<div class="trace-payload">${escapeHtml(argsStr)}</div>` : ""}
+          ${
+            step.result_preview
+              ? `<div class="trace-result-box"><span class="trace-result-label">返回</span>${escapeHtml(step.result_preview)}</div>`
+              : ""
+          }
         </div>
       </div>`;
   }
 
   if (step.kind === "tool_result") {
+    const durStr = step.duration_sec != null ? ` · ${step.duration_sec}s` : "";
     const okTag =
       step.ok === true
-        ? `<span class="tool-ok-tag ok">OK</span>`
+        ? `<span class="tool-status-pill ok">✓ OK${escapeHtml(durStr)}</span>`
         : step.ok === false
-        ? `<span class="tool-ok-tag fail">FAIL</span>`
+        ? `<span class="tool-status-pill fail">✕ FAIL${escapeHtml(durStr)}</span>`
+        : durStr
+        ? `<span class="tool-status-pill ok">✓ 完成${escapeHtml(durStr)}</span>`
         : "";
     return `
       <div class="trace-step ${escapeHtml(actor)}">
@@ -614,8 +636,23 @@ function buildMessageElement(msg) {
       </div>
     </div>
     <div class="trace-body">
-      ${(msg.traces || []).map(buildTraceStepHtml).join("")}
+      <div class="trace-steps-list">${(msg.traces || []).map(buildTraceStepHtml).join("")}</div>
+      <div class="trace-live-stream ${msg.liveThinking?.text ? "" : "hidden"}">
+        <div class="trace-live-header">
+          <span class="actor-chip ${escapeHtml(msg.liveThinking?.actor || "coordinator")}">${escapeHtml(msg.liveThinking?.actor_label || "🎬 主导演")}</span>
+          <span class="trace-live-tag">${msg.liveThinking?.kind === "reasoning" ? "🧠 实时深度思考" : "✍️ 实时生成中"}</span>
+        </div>
+        <div class="trace-live-text">${escapeHtml(msg.liveThinking?.text || "")}</div>
+      </div>
     </div>
+    ${
+      msg.logFile
+        ? `<div class="trace-footer">
+            <span class="trace-log-path">📄 本地日志: <code>data/logs/${escapeHtml(msg.logFile)}</code></span>
+            <button class="btn-copy-log" type="button">复制路径</button>
+          </div>`
+        : ""
+    }
   `;
 
   traceCard.querySelector(".trace-header").addEventListener("click", () => {
@@ -623,15 +660,33 @@ function buildMessageElement(msg) {
     traceCard.classList.toggle("open", msg.traceOpen);
   });
 
+  const copyBtn = traceCard.querySelector(".btn-copy-log");
+  if (copyBtn && msg.logFile) {
+    copyBtn.addEventListener("click", async () => {
+      const relPath = `data/logs/${msg.logFile}`;
+      try {
+        await navigator.clipboard.writeText(relPath);
+        copyBtn.textContent = "✓ 已复制";
+        setTimeout(() => {
+          copyBtn.textContent = "复制路径";
+        }, 1500);
+      } catch {
+        window.prompt("复制以下日志路径：", relPath);
+      }
+    });
+  }
+
   block.appendChild(traceCard);
 
-  // 2. 最终文本回答（Markdown 渲染）
-  if (msg.content) {
-    const mdDiv = document.createElement("div");
-    mdDiv.className = "assistant-markdown";
-    mdDiv.innerHTML = renderMarkdown(msg.content);
-    block.appendChild(mdDiv);
+  // 2. 最终文本回答 / 实时打字机流式区（Markdown 渲染）
+  const displayMd = msg.content || msg.liveDraft || "";
+  const isDraftStreaming = !msg.content && Boolean(msg.liveDraft) && msg.status === "streaming";
+  const mdDiv = document.createElement("div");
+  mdDiv.className = `assistant-markdown ${isDraftStreaming ? "is-streaming" : ""} ${displayMd ? "" : "hidden"}`;
+  if (displayMd) {
+    mdDiv.innerHTML = renderMarkdown(displayMd);
   }
+  block.appendChild(mdDiv);
 
   // 3. 聊天气泡内嵌视频 / GIF 交付区
   if (msg.media && msg.media.length > 0) {
@@ -691,6 +746,8 @@ async function sendMessage() {
     id: `a_${Date.now() + 1}`,
     role: "assistant",
     content: "",
+    liveDraft: "",
+    liveThinking: null,
     status: "streaming",
     liveStatus: "正在唤醒导演组...",
     traceOpen: true,
@@ -774,6 +831,17 @@ async function sendMessage() {
   } finally {
     clearInterval(timerId);
     aiMsg.elapsedSec = (Date.now() - startMs) / 1000;
+    // 清理临时流式草稿与未结束的工具转圈态，避免持久化到 localStorage
+    if (!aiMsg.content && aiMsg.liveDraft) {
+      aiMsg.content = aiMsg.liveDraft;
+    }
+    aiMsg.liveDraft = "";
+    aiMsg.liveThinking = null;
+    for (const st of aiMsg.traces) {
+      if (st.kind === "tool_call" && st.status === "running") {
+        st.status = aiMsg.status === "error" ? "fail" : "done";
+      }
+    }
     state.isStreaming = false;
     state.abortController = null;
     syncComposerState();
@@ -805,29 +873,125 @@ function parseSseFrame(frame) {
   }
 }
 
+let _draftRafId = null;
+
+function setTraceHeaderStatus(msg) {
+  const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
+  if (!existing) return;
+  const traceTitle = existing.querySelector(".trace-title");
+  const stepsCount = existing.querySelector(".trace-steps-count");
+  if (traceTitle && msg.liveStatus) traceTitle.textContent = msg.liveStatus;
+  if (stepsCount) stepsCount.textContent = `${msg.traces.length} 步`;
+}
+
+function updateLiveThinkingBox(msg) {
+  const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
+  if (!existing) return;
+  const liveBox = existing.querySelector(".trace-live-stream");
+  const traceBody = existing.querySelector(".trace-body");
+  if (!liveBox) return;
+
+  if (!msg.liveThinking || !msg.liveThinking.text) {
+    liveBox.classList.add("hidden");
+    const txtEl = liveBox.querySelector(".trace-live-text");
+    if (txtEl) txtEl.textContent = "";
+    return;
+  }
+
+  liveBox.classList.remove("hidden");
+  const chip = liveBox.querySelector(".actor-chip");
+  const tag = liveBox.querySelector(".trace-live-tag");
+  const txtEl = liveBox.querySelector(".trace-live-text");
+  const actor = msg.liveThinking.actor || "coordinator";
+  if (chip) {
+    chip.className = `actor-chip ${actor}`;
+    chip.textContent = msg.liveThinking.actor_label || ACTOR_LABELS[actor] || "🤖 智能体";
+  }
+  if (tag) {
+    tag.textContent = msg.liveThinking.kind === "reasoning" ? "🧠 实时深度思考" : "✍️ 实时生成中";
+  }
+  if (txtEl) {
+    txtEl.textContent = msg.liveThinking.text;
+    txtEl.scrollTop = txtEl.scrollHeight;
+  }
+  if (traceBody) traceBody.scrollTop = traceBody.scrollHeight;
+}
+
+function scheduleLiveDraftRender(msg) {
+  if (_draftRafId) return;
+  _draftRafId = requestAnimationFrame(() => {
+    _draftRafId = null;
+    const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
+    if (!existing) return;
+    const mdDiv = existing.querySelector(".assistant-markdown");
+    if (!mdDiv) return;
+    if (msg.content) return;
+    if (!msg.liveDraft) {
+      mdDiv.classList.add("hidden");
+      mdDiv.classList.remove("is-streaming");
+      mdDiv.innerHTML = "";
+      return;
+    }
+    mdDiv.classList.remove("hidden");
+    mdDiv.classList.add("is-streaming");
+    mdDiv.innerHTML = renderMarkdown(msg.liveDraft);
+    scrollToBottom(false);
+  });
+}
+
+function clearLiveDraftImmediately(msg) {
+  msg.liveDraft = "";
+  const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
+  if (!existing) return;
+  const mdDiv = existing.querySelector(".assistant-markdown");
+  if (mdDiv && !msg.content) {
+    mdDiv.classList.add("hidden");
+    mdDiv.classList.remove("is-streaming");
+    mdDiv.innerHTML = "";
+  }
+}
+
 function appendTraceStepInPlace(msg, step) {
   const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
   if (!existing) {
     updateMessageElementInPlace(msg);
     return;
   }
+  const listEl = existing.querySelector(".trace-steps-list");
   const traceBody = existing.querySelector(".trace-body");
-  const traceTitle = existing.querySelector(".trace-title");
-  const stepsCount = existing.querySelector(".trace-steps-count");
-  if (!traceBody) {
+  if (!listEl) {
     updateMessageElementInPlace(msg);
     return;
   }
-  if (traceTitle && msg.liveStatus) traceTitle.textContent = msg.liveStatus;
-  if (stepsCount) stepsCount.textContent = `${msg.traces.length} 步`;
-  traceBody.insertAdjacentHTML("beforeend", buildTraceStepHtml(step));
-  traceBody.scrollTop = traceBody.scrollHeight;
+  setTraceHeaderStatus(msg);
+  listEl.insertAdjacentHTML("beforeend", buildTraceStepHtml(step));
+  if (traceBody) traceBody.scrollTop = traceBody.scrollHeight;
   scrollToBottom(false);
+}
+
+function updateRunningToolStepInPlace(msg, step) {
+  const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
+  if (!existing || !step.tool_call_id) {
+    updateMessageElementInPlace(msg);
+    return;
+  }
+  const stepEl = existing.querySelector(
+    `.trace-step[data-tool-call-id="${CSS.escape(step.tool_call_id)}"]`
+  );
+  if (!stepEl) {
+    updateMessageElementInPlace(msg);
+    return;
+  }
+  stepEl.outerHTML = buildTraceStepHtml(step);
+  setTraceHeaderStatus(msg);
+  const traceBody = existing.querySelector(".trace-body");
+  if (traceBody) traceBody.scrollTop = traceBody.scrollHeight;
 }
 
 function handleSseEvent(aiMsg, eventName, data) {
   switch (eventName) {
     case "status": {
+      if (data.log_file) aiMsg.logFile = data.log_file;
       aiMsg.liveStatus = data.message || "处理中...";
       const step = { kind: "status", text: aiMsg.liveStatus };
       aiMsg.traces.push(step);
@@ -835,8 +999,63 @@ function handleSseEvent(aiMsg, eventName, data) {
       break;
     }
 
+    case "token_delta": {
+      const actor = data.actor || "coordinator";
+      const actorLabel = data.actor_label || ACTOR_LABELS[actor] || "🤖 智能体";
+      const kind = data.kind || "text";
+      const delta = data.delta || "";
+      if (!delta) break;
+
+      if (actor === "coordinator" && kind === "text") {
+        // 主导演正文：直接在主回复区打字机式流式输出
+        if (aiMsg.liveThinking) {
+          aiMsg.liveThinking = null;
+          updateLiveThinkingBox(aiMsg);
+        }
+        aiMsg.liveStatus = `${actorLabel} 正在生成回复...`;
+        setTraceHeaderStatus(aiMsg);
+        aiMsg.liveDraft = (aiMsg.liveDraft || "") + delta;
+        scheduleLiveDraftRender(aiMsg);
+      } else {
+        // 深度思考推理链 或 子智能体实时文本：在协作卡片内的实时区逐字滚动
+        if (
+          !aiMsg.liveThinking ||
+          aiMsg.liveThinking.actor !== actor ||
+          aiMsg.liveThinking.kind !== kind
+        ) {
+          aiMsg.liveThinking = { actor, actor_label: actorLabel, kind, text: "" };
+        }
+        aiMsg.liveThinking.text += delta;
+        // 避免单轮超长思考拖慢渲染，仅展示最新 1600 字预览（完整内容仍保留在后端日志）
+        if (aiMsg.liveThinking.text.length > 1600) {
+          aiMsg.liveThinking.text = "…" + aiMsg.liveThinking.text.slice(-1500);
+        }
+        aiMsg.liveStatus =
+          kind === "reasoning"
+            ? `${actorLabel} 正在深度思考中...`
+            : `${actorLabel} 正在整理分析...`;
+        setTraceHeaderStatus(aiMsg);
+        updateLiveThinkingBox(aiMsg);
+      }
+      break;
+    }
+
+    case "tool_preparing": {
+      const label = data.actor_label || ACTOR_LABELS[data.actor] || "🤖 智能体";
+      aiMsg.liveStatus = `${label} 正在准备调用 ${data.tool_name}...`;
+      setTraceHeaderStatus(aiMsg);
+      break;
+    }
+
     case "actor_text": {
-      aiMsg.liveStatus = `${data.actor_label || "智能体"} 正在思考分析...`;
+      // 该轮已落定为中间协作步骤：清空主区草稿与实时思考区
+      if (data.actor === "coordinator") {
+        clearLiveDraftImmediately(aiMsg);
+      }
+      aiMsg.liveThinking = null;
+      updateLiveThinkingBox(aiMsg);
+
+      aiMsg.liveStatus = `${data.actor_label || "智能体"} 正在推进下一步...`;
       const step = {
         kind: "actor_text",
         actor: data.actor,
@@ -849,30 +1068,71 @@ function handleSseEvent(aiMsg, eventName, data) {
     }
 
     case "tool_call": {
-      aiMsg.liveStatus = `${data.actor_label || "智能体"} 正在调用 ${data.tool_name}...`;
+      if (data.actor === "coordinator") {
+        clearLiveDraftImmediately(aiMsg);
+      }
+      aiMsg.liveThinking = null;
+      updateLiveThinkingBox(aiMsg);
+
       const step = {
         kind: "tool_call",
+        tool_call_id: data.tool_call_id || "",
         actor: data.actor,
         actor_label: data.actor_label,
         tool_name: data.tool_name,
         args: data.args,
+        status: "running",
+        duration_sec: null,
+        result_preview: "",
       };
       aiMsg.traces.push(step);
+
+      const runningCount = aiMsg.traces.filter(
+        (s) => s.kind === "tool_call" && s.status === "running"
+      ).length;
+      aiMsg.liveStatus =
+        runningCount > 1
+          ? `${data.actor_label || "智能体"} 正在并行执行 ${runningCount} 个工具 (${data.tool_name})...`
+          : `${data.actor_label || "智能体"} 正在执行 ${data.tool_name}...`;
       appendTraceStepInPlace(aiMsg, step);
       break;
     }
 
     case "tool_result": {
-      const step = {
-        kind: "tool_result",
-        actor: data.actor,
-        actor_label: data.actor_label,
-        tool_name: data.tool_name,
-        ok: data.ok,
-        preview: data.preview,
-      };
-      aiMsg.traces.push(step);
-      appendTraceStepInPlace(aiMsg, step);
+      // 按 tool_call_id 精准配对并就地把 ⏳ 执行中 翻成 ✓ OK (耗时)
+      const matched = data.tool_call_id
+        ? aiMsg.traces.find(
+            (s) => s.kind === "tool_call" && s.tool_call_id === data.tool_call_id
+          )
+        : null;
+
+      if (matched) {
+        matched.status =
+          data.ok === true ? "ok" : data.ok === false ? "fail" : "done";
+        matched.duration_sec = data.duration_sec ?? null;
+        matched.result_preview = data.preview || "";
+
+        const remaining = aiMsg.traces.filter(
+          (s) => s.kind === "tool_call" && s.status === "running"
+        ).length;
+        aiMsg.liveStatus =
+          remaining > 0
+            ? `还有 ${remaining} 个工具正在执行中...`
+            : `${data.actor_label || "智能体"} 已收到 ${data.tool_name} 结果，继续分析中...`;
+        updateRunningToolStepInPlace(aiMsg, matched);
+      } else {
+        const step = {
+          kind: "tool_result",
+          actor: data.actor,
+          actor_label: data.actor_label,
+          tool_name: data.tool_name,
+          ok: data.ok,
+          duration_sec: data.duration_sec ?? null,
+          preview: data.preview,
+        };
+        aiMsg.traces.push(step);
+        appendTraceStepInPlace(aiMsg, step);
+      }
       break;
     }
 
@@ -887,11 +1147,15 @@ function handleSseEvent(aiMsg, eventName, data) {
       break;
 
     case "final_answer":
+      aiMsg.liveDraft = "";
+      aiMsg.liveThinking = null;
       aiMsg.content = data.text || aiMsg.content;
       updateMessageElementInPlace(aiMsg);
       break;
 
     case "error":
+      aiMsg.liveDraft = "";
+      aiMsg.liveThinking = null;
       aiMsg.status = "error";
       aiMsg.traces.push({ kind: "error", text: data.message || "后端执行异常" });
       if (!aiMsg.content) aiMsg.content = `**执行报错**：${data.message || "未知错误"}`;
@@ -899,6 +1163,9 @@ function handleSseEvent(aiMsg, eventName, data) {
       break;
 
     case "done":
+      if (data.log_file) aiMsg.logFile = data.log_file;
+      aiMsg.liveDraft = "";
+      aiMsg.liveThinking = null;
       if (aiMsg.status === "streaming") {
         aiMsg.status = "done";
         aiMsg.traceOpen = false; // 完成后自动折起思考面板，突出最终汇报与播放器

@@ -244,9 +244,12 @@ def transcribe_audio_window(
                 str(wav_path),
                 language="zh",
                 vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 250},
+                vad_parameters={"min_silence_duration_ms": 300},
                 word_timestamps=True,
-                initial_prompt="以下是普通话电影对白，请使用标准简体中文和常用标点（句号、问号、感叹号、逗号）。",
+                condition_on_previous_text=False,  # 切断跨窗幻觉滚雪球与解码卡死
+                hallucination_silence_threshold=1.0,  # 配合 word_timestamps 自动抑制静音/配乐段幻觉
+                no_speech_threshold=0.6,
+                initial_prompt="普通话简体中文。",  # 极简风格锚定，避免长指令句被 Whisper 背诵复读
             )
             seg_list = list(segments_gen)
         elapsed = round(time.perf_counter() - t0, 2)

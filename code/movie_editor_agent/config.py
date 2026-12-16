@@ -1,11 +1,15 @@
 """Paths, environment loading, movie discovery, and LLM client factory."""
 
 from __future__ import annotations
+from collections import deque
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from dotenv import load_dotenv
+from langchain_core.outputs import ChatGenerationChunk
 from langchain_openai import ChatOpenAI
+from pydantic import PrivateAttr
 
 CODE_DIR = Path(__file__).resolve().parent.parent
 PROJECT_ROOT = CODE_DIR.parent
@@ -15,6 +19,7 @@ TEXT_DATA_DIR = DATA_DIR / "text_data"
 OUTPUT_DIR = DATA_DIR / "output"
 WORKSPACE_DIR = CODE_DIR / "agent_workspace"
 MEMORY_DIR = DATA_DIR / "memory_data"
+LOGS_DIR = DATA_DIR / "logs"
 
 ENV_PATH = CODE_DIR / ".env"
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".flv"}
@@ -25,6 +30,7 @@ def ensure_directories() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
     (WORKSPACE_DIR / "plans").mkdir(parents=True, exist_ok=True)
 
 
@@ -97,27 +103,151 @@ def resolve_movie(movie_name: str) -> MovieAsset:
     raise ValueError(f"未找到电影 '{movie_name}'。当前媒体库可用影片: [{available}]")
 
 
+class SiliconFlowChatOpenAI(ChatOpenAI):
+    """兼容 SiliconFlow / GLM 思考模型的 ChatOpenAI 子类。
+
+    修复两个流式兼容性问题：
+    1. SiliconFlow 流式接口在每个 chunk 上都重复携带累计 usage，导致 LangChain 合并 chunk 时
+       将 token 数累加膨胀数百倍，进而误触发 deepagents 的 SummarizationMiddleware；
+       此处仅在流结束的最终 chunk 保留一次真实 usage。
+    2. 标准 ChatOpenAI 会静默丢弃流式 delta 中的 reasoning_content 字段；
+       此处将其透传到 AIMessageChunk.additional_kwargs["reasoning_content"]，
+       使前端可实时逐字显示深度思考过程，并完整记录到本地轨迹日志。
+    """
+
+    _seen_usage_chunk_ids: deque[str] = PrivateAttr(
+        default_factory=lambda: deque(maxlen=256)
+    )
+
+    def _convert_chunk_to_generation_chunk(
+        self,
+        chunk: dict,
+        default_chunk_class: type,
+        base_generation_info: dict | None,
+    ) -> ChatGenerationChunk | None:
+        reasoning_delta = ""
+        chunk_for_super = chunk
+
+        if isinstance(chunk, dict):
+            choices = chunk.get("choices") or []
+            finish_reason = None
+            if choices and isinstance(choices[0], dict):
+                finish_reason = choices[0].get("finish_reason")
+                delta = choices[0].get("delta")
+                if isinstance(delta, dict):
+                    rc = delta.get("reasoning_content") or delta.get("reasoning")
+                    if isinstance(rc, str) and rc:
+                        reasoning_delta = rc
+
+            raw_usage = chunk.get("usage")
+            if raw_usage is not None:
+                is_intermediate = bool(choices) and finish_reason is None
+                has_real_usage = isinstance(raw_usage, dict) and any(
+                    int(raw_usage.get(k, 0) or 0) > 0
+                    for k in (
+                        "prompt_tokens",
+                        "completion_tokens",
+                        "total_tokens",
+                        "input_tokens",
+                        "output_tokens",
+                    )
+                )
+                chunk_id = str(chunk.get("id") or "")
+                duplicate_usage = bool(
+                    chunk_id and chunk_id in self._seen_usage_chunk_ids
+                )
+
+                if is_intermediate or not has_real_usage or duplicate_usage:
+                    chunk_for_super = {
+                        k: v for k, v in chunk.items() if k != "usage"
+                    }
+                elif chunk_id:
+                    self._seen_usage_chunk_ids.append(chunk_id)
+
+        generation_chunk = super()._convert_chunk_to_generation_chunk(
+            chunk_for_super,
+            default_chunk_class,
+            base_generation_info,
+        )
+        if generation_chunk is None:
+            return None
+
+        if reasoning_delta:
+            msg = generation_chunk.message
+            if isinstance(msg.additional_kwargs, dict):
+                if not msg.additional_kwargs.get("reasoning_content"):
+                    msg.additional_kwargs["reasoning_content"] = reasoning_delta
+
+        return generation_chunk
+
+
+_SILICONFLOW_THINKING_MODEL_MARKERS = (
+    "glm-4.5",
+    "glm-4.6",
+    "glm-4.7",
+    "glm-5",
+    "qwen3",
+    "deepseek-v3.1",
+    "deepseek-v3.2",
+    "hunyuan-a13b",
+)
+
+
+def _supports_siliconflow_thinking(model_name: str, base_url: str | None) -> bool:
+    """判断当前是否为支持 enable_thinking / thinking_budget 的 SiliconFlow 混合思考模型。"""
+    if not base_url or "siliconflow" not in base_url.lower():
+        return False
+    lower_name = model_name.lower()
+    return any(marker in lower_name for marker in _SILICONFLOW_THINKING_MODEL_MARKERS)
+
+
 def build_chat_model(
     model_override: str | None = None,
-    temperature: float = 0.2,
+    temperature: float | None = None,
+    enable_thinking: bool = False,
+    thinking_budget: int | None = None,
+    max_tokens: int = 8192,
 ) -> ChatOpenAI:
-    """Construct a LangChain ChatOpenAI instance using code/.env settings."""
+    """Construct a LangChain ChatOpenAI instance using code/.env settings.
+
+    注意：严禁对影视剪辑 Agent 设置 frequency_penalty > 0，否则长上下文中高频重复的
+    时间戳数字与 JSON 键名会被累计扣分封杀，导致模型退化为输出省略号或 null。
+    """
     load_env()
     api_key = os.getenv("SILICONFLOW_API_KEY")
     base_url = os.getenv("SILICONFLOW_BASE_URL")
     model_name = model_override or os.getenv("MODEL_NAME")
 
     if not api_key:
-        raise ValueError("未检测到 OPENAI_API_KEY，请检查 code/.env 配置。")
+        raise ValueError("未检测到 SILICONFLOW_API_KEY，请检查 code/.env 配置。")
     if not model_name:
         raise ValueError("未检测到 MODEL_NAME，请检查 code/.env 配置。")
 
-    return ChatOpenAI(
-        model=model_name,
-        api_key=api_key,
-        base_url=base_url,
-        temperature=temperature,
-        use_responses_api=False,  # 强制走标准 /chat/completions 接口，兼容性最稳
-        max_retries=3,  # 遇到 503 或瞬时抖动时自动重试，不直接崩盘
-        timeout=120,  # 避免复杂推理单步耗时过长触发超时
+    effective_temp = (
+        (0.6 if enable_thinking else 0.2) if temperature is None else temperature
     )
+    effective_max_tokens = max_tokens
+    if enable_thinking and thinking_budget is not None:
+        # 确保总输出上限足够覆盖思考预算 + 完整回复/工具调用 JSON，防止正文被截断
+        effective_max_tokens = max(max_tokens, int(thinking_budget) + 2048)
+
+    extra_body: dict[str, Any] = {}
+    if _supports_siliconflow_thinking(model_name, base_url):
+        extra_body["enable_thinking"] = bool(enable_thinking)
+        if enable_thinking and thinking_budget is not None:
+            extra_body["thinking_budget"] = int(thinking_budget)
+
+    kwargs: dict[str, Any] = {
+        "model": model_name,
+        "api_key": api_key,
+        "base_url": base_url,
+        "temperature": effective_temp,
+        "max_tokens": effective_max_tokens,
+        "use_responses_api": False,  # 强制走标准 /chat/completions 接口，兼容性最稳
+        "max_retries": 3,  # 遇到 503 或瞬时抖动时自动重试，不直接崩盘
+        "timeout": 120,  # 避免复杂推理单步耗时过长触发超时
+    }
+    if extra_body:
+        kwargs["extra_body"] = extra_body
+
+    return SiliconFlowChatOpenAI(**kwargs)

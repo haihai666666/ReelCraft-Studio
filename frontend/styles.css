@@ -688,6 +688,100 @@ html, body {
   display: flex;
 }
 
+.trace-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+/* 实时思考 / 子智能体逐字流预览盒 */
+.trace-live-stream {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(245, 158, 11, 0.05);
+  border: 1px dashed var(--amber-border);
+}
+
+.trace-live-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.trace-live-tag {
+  font-size: 11px;
+  color: #fcd34d;
+  font-weight: 600;
+}
+
+.trace-live-text {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 130px;
+  overflow-y: auto;
+  line-height: 1.5;
+}
+
+.trace-live-text::after {
+  content: "▍";
+  color: var(--amber);
+  margin-left: 2px;
+  animation: blink-cursor 0.9s steps(2, start) infinite;
+}
+
+@keyframes blink-cursor {
+  to { opacity: 0; }
+}
+
+.trace-footer {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: rgba(0, 0, 0, 0.22);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.trace-card.open .trace-footer {
+  display: flex;
+}
+
+.trace-log-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-log-path code {
+  font-family: var(--font-mono);
+  color: var(--text-secondary);
+}
+
+.btn-copy-log {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 0.14s ease;
+}
+
+.btn-copy-log:hover {
+  color: #fcd34d;
+  border-color: var(--amber-border);
+}
+
 .trace-step {
   display: flex;
   align-items: flex-start;
@@ -704,6 +798,10 @@ html, body {
 .trace-step.video-editor { border-left-color: var(--violet); }
 .trace-step.subagent { border-left-color: var(--text-muted); }
 .trace-step.error { border-left-color: var(--rose); background: var(--rose-soft); }
+.trace-step.is-running {
+  background: rgba(245, 158, 11, 0.05);
+  box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.14);
+}
 
 .actor-chip {
   font-size: 11px;
@@ -766,6 +864,68 @@ html, body {
 .tool-ok-tag.ok { background: var(--emerald-soft); color: var(--emerald); }
 .tool-ok-tag.fail { background: var(--rose-soft); color: var(--rose); }
 
+.tool-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  padding: 1.5px 7px;
+  border-radius: 99px;
+  font-weight: 600;
+}
+
+.tool-status-pill.running {
+  background: var(--amber-soft);
+  color: #fcd34d;
+  border: 1px solid var(--amber-border);
+}
+
+.tool-status-pill.ok {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.tool-status-pill.fail {
+  background: var(--rose-soft);
+  color: var(--rose);
+}
+
+.mini-spinner {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(252, 211, 77, 0.25);
+  border-top-color: #fcd34d;
+  animation: spin 0.75s linear infinite;
+  display: inline-block;
+}
+
+.trace-result-box {
+  margin-top: 5px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  background: rgba(52, 211, 153, 0.05);
+  border: 1px solid rgba(52, 211, 153, 0.14);
+  padding: 5px 8px;
+  border-radius: 6px;
+  max-height: 110px;
+  overflow-y: auto;
+}
+
+.trace-result-label {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--emerald);
+  background: var(--emerald-soft);
+  padding: 0 5px;
+  border-radius: 3px;
+  margin-right: 6px;
+}
+
 .trace-payload {
   margin-top: 4px;
   font-family: var(--font-mono);
@@ -787,6 +947,17 @@ html, body {
   padding: 16px 18px;
   color: var(--text-primary);
   word-break: break-word;
+}
+
+.assistant-markdown.is-streaming {
+  border-color: var(--amber-border);
+}
+
+.assistant-markdown.is-streaming > :last-child::after {
+  content: "▍";
+  color: var(--amber);
+  margin-left: 3px;
+  animation: blink-cursor 0.9s steps(2, start) infinite;
 }
 
 .assistant-markdown h1,
