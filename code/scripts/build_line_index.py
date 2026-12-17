@@ -218,14 +218,18 @@ def init_db() -> sqlite3.Connection:
 
 
 def index_single_movie(
-    conn: sqlite3.Connection, movie_name: str, video_path: Path, txt_path: Path | None
+    conn: sqlite3.Connection,
+    movie_name: str,
+    video_path: Path,
+    txt_path: Path | None,
+    force: bool = False,
 ):
     mtime = video_path.stat().st_mtime
     row = conn.execute(
         "SELECT video_mtime, line_count FROM indexed_movies WHERE movie_name = ?",
         (movie_name,),
     ).fetchone()
-    if row and abs(row[0] - mtime) < 1.0:
+    if not force and row and abs(row[0] - mtime) < 1.0:
         print(f"⏭️  跳过已入库电影：《{movie_name}》（{row[1]} 句）")
         return
 
@@ -259,6 +263,8 @@ def index_single_movie(
                 "-i",
                 str(video_path),
                 "-vn",
+                "-af",
+                "aresample=async=1:first_pts=0",
                 "-ac",
                 "1",
                 "-ar",
@@ -407,6 +413,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--movie", type=str, default="", help="只测试入库某一部电影")
     parser.add_argument(
+        "--force", action="store_true", help="强制重新转写并覆盖已入库电影"
+    )
+    parser.add_argument(
         "--skip-embed", action="store_true", help="只跑 Whisper 不建向量"
     )
     args = parser.parse_args()
@@ -416,7 +425,9 @@ def main():
         if args.movie and args.movie not in name:
             continue
         if asset.video_path and asset.video_path.exists():
-            index_single_movie(conn, name, asset.video_path, asset.transcript_path)
+            index_single_movie(
+                conn, name, asset.video_path, asset.transcript_path, force=args.force
+            )
 
     if not args.skip_embed:
         build_embeddings(conn)

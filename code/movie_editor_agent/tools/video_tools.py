@@ -547,8 +547,8 @@ def export_gif(
 def render_mashup_clips(
     clips: list[dict] | None = None,
     output_filename: str = "mashup_dialogue.mp4",
-    pad_before: float = 0.08,
-    pad_after: float = 0.12,
+    pad_before: float = 0.12,
+    pad_after: float = 0.18,
     plan_filename: str = "",
 ) -> str:
     """将多部不同电影的短台词片段一步到位渲染成【0秒极速硬切】的隔剧对话混剪视频。
@@ -558,9 +558,9 @@ def render_mashup_clips(
     Args:
         clips: 可选，手动传入片段列表（至少 2 段），每项需含 movie_name、start_sec、end_sec；若已提供 plan_filename 可省略。
         output_filename: 成片文件名，例如 "cross_movie_argue.mp4"。
-        pad_before: 每句开头前保留的极短缓冲秒数（0.0~0.5，默认 0.08 秒）。
-        pad_after: 每句结尾后保留的极短缓冲秒数（0.0~0.5，默认 0.12 秒）。
-        plan_filename: 推荐！/plans/ 目录下的混剪计划文件名（如 "cross_movie_argue.json" 或 "/plans/cross_movie_argue.json"），工具会直接从磁盘完整读取，避免大文件截断或抄错秒数。
+        pad_before: 每句开头前保留的极短缓冲秒数（0.0~0.5，默认 0.12 秒，防快起音吞首字）。
+        pad_after: 每句结尾后保留的极短缓冲秒数（0.0~0.5，默认 0.18 秒，防快语速吞尾字）。
+        plan_filename: 推荐！/plans/ 目录下的混剪计划文件名（如 "cross_movie_argue.json"），直接从磁盘完整读取。
     """
     resolved_clips = clips
     if plan_filename and plan_filename.strip():
@@ -584,9 +584,9 @@ def render_mashup_clips(
         resolved_clips = plan_data.get("clips") or plan_data.get("segments")
         assembly = plan_data.get("assembly") or {}
         if isinstance(assembly, dict):
-            if "pad_before" in assembly and pad_before == 0.08:
+            if "pad_before" in assembly and pad_before == 0.12:
                 pad_before = float(assembly["pad_before"])
-            if "pad_after" in assembly and pad_after == 0.12:
+            if "pad_after" in assembly and pad_after == 0.18:
                 pad_after = float(assembly["pad_after"])
         if (not output_filename or output_filename == "mashup_dialogue.mp4") and plan_data.get("final_output"):
             output_filename = str(plan_data["final_output"])

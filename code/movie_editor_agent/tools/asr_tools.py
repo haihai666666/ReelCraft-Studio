@@ -158,16 +158,14 @@ def transcribe_audio_window(
     movie_name: str,
     start_sec: float,
     end_sec: float,
-    include_words: bool = False,
 ) -> str:
-    """对电影指定时间窗口的真实音轨做本地 Whisper 毫秒级听音精校，返回补齐漏词后的逐句精确起止秒数和句后停顿。
-    在通过台词库粗定位到目标场景后、正式下发剪辑时间表之前，必须调用此工具精校准确入出点！
+    """对电影指定时间窗口的真实音轨做本地 Whisper 毫秒级听音精校（兜底工具）。
+    【省 Token 规则】若 `get_dialogue_context` 已返回 `asr_verified: true`（影片已入全片精确库），请直接采用其毫秒级起止时间，严禁重复调用本工具！仅对未入库新电影或疑似漏词区间才调用一次。
 
     Args:
         movie_name: 电影名称，例如 "夏洛特烦恼"。
         start_sec: 听音窗口起始秒数（>= 0）。
         end_sec: 听音窗口结束秒数（单次窗口长度不超过 120 秒）。
-        include_words: 是否返回逐词毫秒时间戳（默认 False 省 Token；做单字鬼畜拼接时可设为 True）。
     """
     try:
         asset = resolve_movie(movie_name)
@@ -210,6 +208,8 @@ def transcribe_audio_window(
             "-i",
             str(asset.video_path),
             "-vn",
+            "-af",
+            "aresample=async=1",
             "-ac",
             "1",
             "-ar",
@@ -255,26 +255,27 @@ def transcribe_audio_window(
         elapsed = round(time.perf_counter() - t0, 2)
 
         utterances = _split_into_fine_sentences(
-            seg_list, offset_sec=start_sec, include_words=include_words
+            seg_list, offset_sec=start_sec, include_words=False
         )
+        compact_lines = [
+            f"[{u['start_sec']}-{u['end_sec']}s | gap_after={u['gap_after_sec']}s] {u['text']}"
+            for u in utterances
+        ]
 
         return json.dumps(
             {
                 "ok": True,
-                "movie_name": asset.name,
+                "movie": asset.name,
                 "window_sec": [start_sec, end_sec],
-                "device": device_used,
                 "asr_elapsed_sec": elapsed,
-                "utterance_count": len(utterances),
-                "utterances": utterances,
+                "count": len(compact_lines),
+                "lines": compact_lines,
                 "cutting_tip": (
-                    "请严格依据 utterances 中的精确 start_sec 与 end_sec 设定剪辑点："
-                    "开头一般取目标首句 start_sec - 0.3 秒，结尾取目标末句 end_sec + 0.4 秒，"
+                    "请依据以上精确起止秒数定界：首句 start_sec - 0.3s，末句 end_sec + 0.4s，"
                     "并确保不侵入下一场无关对话的 start_sec。"
                 ),
             },
             ensure_ascii=False,
-            indent=2,
         )
     except Exception as e:
         return json.dumps(
