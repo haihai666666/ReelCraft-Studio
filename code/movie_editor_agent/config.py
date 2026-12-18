@@ -17,6 +17,7 @@ PROJECT_ROOT = CODE_DIR.parent
 DATA_DIR = PROJECT_ROOT / "data"
 MOVIE_DATA_DIR = DATA_DIR / "movie_data"
 TEXT_DATA_DIR = DATA_DIR / "text_data"
+BGM_DATA_DIR = DATA_DIR / "bgm_data"
 OUTPUT_DIR = DATA_DIR / "output"
 WORKSPACE_DIR = CODE_DIR / "agent_workspace"
 MEMORY_DIR = DATA_DIR / "memory_data"
@@ -24,10 +25,12 @@ LOGS_DIR = DATA_DIR / "logs"
 
 ENV_PATH = CODE_DIR / ".env"
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".flv"}
+AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".flac", ".aac", ".ogg"}
 
 
 def ensure_directories() -> None:
     """Ensure runtime output and agent workspace directories exist."""
+    BGM_DATA_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
     MEMORY_DIR.mkdir(parents=True, exist_ok=True)
@@ -102,6 +105,51 @@ def resolve_movie(movie_name: str) -> MovieAsset:
             f"电影名 '{movie_name}' 匹配到多部影片 ({matched})，请提供更准确的名称。"
         )
     raise ValueError(f"未找到电影 '{movie_name}'。当前媒体库可用影片: [{available}]")
+
+
+def discover_bgms() -> dict[str, Path]:
+    """扫描 data/bgm_data/ 下所有可用 BGM，返回 {去后缀名: 文件路径}。"""
+    bgms: dict[str, Path] = {}
+    if BGM_DATA_DIR.exists():
+        for p in sorted(BGM_DATA_DIR.iterdir()):
+            if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS:
+                bgms[p.stem] = p
+    return bgms
+
+
+def resolve_bgm(bgm_name: str) -> tuple[str, Path]:
+    """解析用户或 Agent 传入的 BGM 名称（支持去后缀、忽略大小写、唯一模糊匹配）。"""
+    bgms = discover_bgms()
+    if not bgms:
+        raise FileNotFoundError(
+            f"BGM 曲库为空，请先将音频文件放入 {BGM_DATA_DIR}。"
+        )
+
+    cleaned = bgm_name.strip().strip("《》\"'")
+    for ext in AUDIO_EXTENSIONS:
+        if cleaned.lower().endswith(ext):
+            cleaned = cleaned[: -len(ext)]
+            break
+
+    lower_map = {name.lower(): (name, path) for name, path in bgms.items()}
+    if cleaned.lower() in lower_map:
+        return lower_map[cleaned.lower()]
+
+    partial = [
+        (name, path)
+        for name, path in bgms.items()
+        if cleaned and cleaned.lower() in name.lower()
+    ]
+    if len(partial) == 1:
+        return partial[0]
+
+    available = ", ".join(bgms.keys())
+    if len(partial) > 1:
+        matched = ", ".join(name for name, _ in partial)
+        raise ValueError(
+            f"BGM 名 '{bgm_name}' 匹配到多首音频 ({matched})，请提供更准确的名称。"
+        )
+    raise ValueError(f"未找到 BGM '{bgm_name}'。当前可用 BGM: [{available}]")
 
 
 class SiliconFlowChatOpenAI(ChatOpenAI):

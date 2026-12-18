@@ -13,6 +13,7 @@ from movie_editor_agent.tools import (
     get_indexed_line_context,
     get_movie_outline,
     get_video_info,
+    list_bgms,
     list_indexed_movies,
     list_movies,
     render_mashup_clips,
@@ -42,8 +43,8 @@ RESEARCHER_PROMPT = """你是电影剧本考据与时间定位专员（script-re
 3. **全局串戏 + `save_mashup_plan` 一步硬校验落盘**：
    - 从候选池中严格挑选 **12~16 句**（凑足 20~30 秒，单句均长约 1.2~1.8s；若用户同时写了目标时长和较少句数，以凑满目标时长为准），直接利用 `semantic_search_lines` 已附带的前后邻句淘汰歌词、半句或明显听错字的怪句（如不通顺的谐音误识别），确保相邻异片、不重复、句句接得住上一句的话茬。
    - **严禁把选出的 10+ 句逐个串行调用 `get_indexed_line_context` 检查！** 搜索结果已经过完整句过滤并附带前后邻句，**只有当你明确打算合并某句跨行台词时**才对那 1~2 句调用 `get_indexed_line_context`。
-   - **严禁使用 `write_file`/`read_file` 手写混剪 JSON！** 直接调用 `save_mashup_plan(plan_filename, title, items, output_filename, target_min_sec, target_max_sec)` 校验落盘（若某句跨相邻两行，用 `end_line_uid` 合并）。
-   - 若返回 `ok=false`，按 `validation_errors` 补搜 1 轮并重调 `save_mashup_plan` 直到 `ok=true`。
+   - **严禁使用 `write_file`/`read_file` 手写混剪 JSON！** 直接调用 `save_mashup_plan(plan_filename, title, items, output_filename, target_min_sec, target_max_sec)` 校验落盘（若某句跨相邻两行，用 `end_line_uid` 合并；若主导演指定了配乐，顺手填入 `bgm_name` / `bgm_start_sec`）。
+   - 若返回 `ok=false` 或主导演打回替换 1~2 句，**必须单轮并发 3~4 次不同口语的 `semantic_search_lines`** 一次找齐候补，再重调 `save_mashup_plan` 直到 `ok=true`（严禁一轮只搜 1 句拖慢节奏）。
 4. 汇报 `plan_filename`、`expected_duration_sec` 和完整 `script_preview` 给主导演即可。
 
 【沙箱边界禁令】
@@ -51,9 +52,10 @@ RESEARCHER_PROMPT = """你是电影剧本考据与时间定位专员（script-re
 """
 
 EDITOR_PROMPT = """你是专业视频剪辑执行师（video-editor）。严格按指令高效出片，不做多余探测。
-1. **多电影隔剧混剪**：直接调用 `render_mashup_clips(plan_filename="xxx.json", output_filename="xxx.mp4")` 一步硬切出片，严禁用 `read_file` 读 JSON，也无需调用 `get_video_info` 或 `cut_video_clip`。
+1. **多电影隔剧混剪（支持 BGM 混音）**：直接调用 `render_mashup_clips(plan_filename="xxx.json", output_filename="xxx.mp4", ...)` 一步硬切出片，严禁用 `read_file` 读 JSON，也无需调用 `get_video_info` 或 `cut_video_clip`。
+   - 若指令要求配 BGM，透传 `bgm_name`、`bgm_start_sec`（如 `9.0` 表示从音频第 9 秒对齐视频 0 秒切入）、`bgm_volume`（默认 `0.22`，绝不盖过电影人声）和 `bgm_ducking=True`；不确定曲名时先调 1 次 `list_bgms` 确认。若计划 JSON 已记录 BGM 且指令未覆盖，工具会自动继承。
 2. **单片裁剪 / 动图**：已拿到明确电影名和起止秒数时，直接调用 `cut_video_clip`（上限 45s）或 `export_gif`（上限 15s），工具内部会自动校验时长边界，无需先调 `get_video_info`；多段带转场同片混剪先 `cut_video_clip` 再 `concat_video_clips`。
-3. **异常自愈**：若工具返回 `ok=false`，读懂 `error` 后调整参数重试。完成后汇报 `output_filename`、`output_path`、`actual_duration_sec` 与 `file_size_kb`。
+3. **异常自愈**：若工具返回 `ok=false`，读懂 `error` 后调整参数重试。完成后汇报 `output_filename`、`output_path`、`actual_duration_sec`、`file_size_kb`（若含 BGM 一并汇报所用曲名与切入秒数）。
 4. 严禁调用 ls / glob 找本地磁盘文件。
 """
 
@@ -120,6 +122,7 @@ def build_subagents() -> list[dict]:
             "model": editor_model,
             "tools": [
                 list_movies,
+                list_bgms,
                 get_video_info,
                 cut_video_clip,
                 concat_video_clips,

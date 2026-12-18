@@ -13,7 +13,7 @@ import numpy as np
 from langchain_core.tools import tool
 from openai import OpenAI
 
-from movie_editor_agent.config import DATA_DIR, WORKSPACE_DIR, load_env
+from movie_editor_agent.config import DATA_DIR, WORKSPACE_DIR, load_env, resolve_bgm
 
 INDEX_DIR = DATA_DIR / "index"
 DB_PATH = INDEX_DIR / "movie_lines.sqlite"
@@ -403,6 +403,10 @@ def save_mashup_plan(
     pad_before: float = 0.12,
     pad_after: float = 0.18,
     require_adjacent_different_movies: bool = True,
+    bgm_name: str = "",
+    bgm_start_sec: float = 0.0,
+    bgm_volume: float = 0.22,
+    bgm_ducking: bool = True,
 ) -> str:
     """【多电影台词混剪唯一专用落盘与硬校验工具】严禁使用 write_file/read_file 手写混剪 JSON！
     直接从 SQLite 索引库查取真实起止时间，自动拦截重复台词、相邻撞片、半截残句与时长不达标，
@@ -419,6 +423,10 @@ def save_mashup_plan(
         pad_before: 每句前缓冲秒数（默认 0.12，防止快起音吞首字）。
         pad_after: 每句后缓冲秒数（默认 0.18，避免快语速吞尾字）。
         require_adjacent_different_movies: 是否强制相邻两句不同电影（默认 True）。
+        bgm_name: 可选，混剪配乐名称（如 "LOSER_BGM"）；留空表示不配背景音乐。
+        bgm_start_sec: 可选，BGM 从音频自身第几秒开始切入（对齐视频 0 秒，默认 0.0）。
+        bgm_volume: 可选，BGM 相对音量（0.05~0.50，默认 0.22，低于电影台词）。
+        bgm_ducking: 可选，是否开启人声自动闪避（默认 True）。
     """
     if not DB_PATH.exists():
         return json.dumps(
@@ -497,7 +505,8 @@ def save_mashup_plan(
         ph = ",".join("?" for _ in uid_list)
         rows = conn.execute(
             f"""
-            SELECT line_uid, movie_name, speaker, text, start_sec, end_sec, duration_sec
+            SELECT line_uid, movie_name, speaker, text, start_sec, end_sec,
+                   duration_sec, gap_before_sec, gap_after_sec
             FROM movie_lines
             WHERE line_uid IN ({ph})
             """,
@@ -579,6 +588,8 @@ def save_mashup_plan(
                 "start_sec": round(start_sec, 2),
                 "end_sec": round(end_sec, 2),
                 "duration_sec": dur,
+                "gap_before_sec": span_rows[0][7],
+                "gap_after_sec": span_rows[-1][8],
                 "reply_to": reply_to or ("开场立题" if idx == 0 else "承接上句"),
                 "boundary_check": f"接话逻辑：{reply_to or '承接上句'}",
             }
@@ -602,6 +613,19 @@ def save_mashup_plan(
             f"总时长偏长：当前 {len(resolved_clips)} 句预计成片 {expected_duration_sec}s，"
             f"超出目标上限 {target_max_sec}s 约 {excess}s，请精简 1~2 句后重试。"
         )
+
+    bgm_cfg: dict | None = None
+    if (bgm_name or "").strip():
+        try:
+            canonical_bgm, _ = resolve_bgm(bgm_name)
+            bgm_cfg = {
+                "name": canonical_bgm,
+                "start_sec": max(0.0, float(bgm_start_sec)),
+                "volume": round(max(0.05, min(0.5, float(bgm_volume))), 3),
+                "ducking": bool(bgm_ducking),
+            }
+        except Exception as e:
+            errors.append(f"BGM 配置校验失败: {e}")
 
     script_preview = [
         f"{c['index']}. [{c['movie_name']}|{c['speaker']}|{c['start_sec']}-{c['end_sec']}s({c['duration_sec']}s)] {c['text']} ← {c['reply_to']}"
@@ -633,6 +657,19 @@ def save_mashup_plan(
         out_video = f"{out_video}.mp4"
 
     unique_movies = list(dict.fromkeys(c["movie_name"] for c in resolved_clips))
+    assembly_doc: dict = {
+        "transition": (
+            f"0秒极速硬切（16:9满屏 + loudnorm响度统一 + BGM:{bgm_cfg['name']}@{bgm_cfg['start_sec']}s）"
+            if bgm_cfg
+            else "0秒极速硬切（16:9满屏 + loudnorm响度统一）"
+        ),
+        "expected_duration_sec": expected_duration_sec,
+        "pad_before": safe_pad_b,
+        "pad_after": safe_pad_a,
+    }
+    if bgm_cfg:
+        assembly_doc["bgm"] = bgm_cfg
+
     plan_doc = {
         "title": title.strip() or Path(safe_plan_name).stem,
         "movie": f"跨电影混剪（{len(unique_movies)}部：{' / '.join(unique_movies)}）",
@@ -640,12 +677,7 @@ def save_mashup_plan(
         "expected_duration_sec": expected_duration_sec,
         "raw_total_sec": raw_total_sec,
         "clip_count": len(resolved_clips),
-        "assembly": {
-            "transition": "0秒极速硬切（16:9满屏 + loudnorm响度统一）",
-            "expected_duration_sec": expected_duration_sec,
-            "pad_before": safe_pad_b,
-            "pad_after": safe_pad_a,
-        },
+        "assembly": assembly_doc,
         "clips": resolved_clips,
     }
     plan_file_path.write_text(

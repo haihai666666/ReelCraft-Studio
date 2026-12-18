@@ -15,7 +15,7 @@ from movie_editor_agent.config import (
     load_env,
 )
 from movie_editor_agent.subagents import build_subagents
-from movie_editor_agent.tools import list_movies
+from movie_editor_agent.tools import list_bgms, list_movies
 from langchain_core.tracers.langchain import wait_for_all_tracers
 import sqlite3
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -32,7 +32,8 @@ COORDINATOR_SYSTEM_PROMPT = """你是影视剪辑智能体团队的【总导演 
    - **MP4 ⇄ GIF 同区间直出**：严禁把 `data/output/*.mp4` 当成电影名；直接复用原电影名 + 相同 `[start_sec, end_sec]`（≤15s）调用 `export_gif` 并换新文件名。
 3. 【多电影隔剧对话 / 台词衔接混剪】
    - 第一次委派 `script-researcher` 时就写全目标：主题、目标时长区间（`target_min_sec`、`target_max_sec`）、计划文件名（如 `cross_movie_argue.json`）及成片名（如 `cross_movie_argue.mp4`），要求其**分阶段并发批搜并一次性调用 `save_mashup_plan` 校验落盘**（以凑满目标时长优先，20~30s 通常需 12~16 句）。
-   - **严禁调用 `read_file` 重读计划文件！** 直接认真审阅考据员返回的 `script_preview`：检查是否有不通顺/明显听错字的怪句、出戏带具体片中人名的句子或接不住话茬的断层；若发现明显问题则打回 `script-researcher` 精修（最多 1 次，精确指出要替换哪几句）；全部过关后立即委派 `video-editor` 调用 `render_mashup_clips(plan_filename="xxx.json", output_filename="xxx.mp4")` 一步出片。
+   - **严禁调用 `read_file` 重读计划文件！** 直接认真审阅考据员返回的 `script_preview`：检查是否有不通顺/明显听错字的怪句、出戏带具体片中人名的句子或接不住话茬的断层；若发现明显问题则打回 `script-researcher` 精修（最多 1 次，精确指出要替换哪几句）；全部过关后立即委派 `video-editor` 调用 `render_mashup_clips(plan_filename="xxx.json", output_filename="xxx.mp4", ...)` 一步出片。
+   - **BGM 配乐混音**：若用户要求给混剪加背景音乐，可先调 `list_bgms` 确认曲库曲名（已明确给出如 `LOSER_BGM` 时可直接透传），并把 `bgm_name`、`bgm_start_sec`（如从音频第 9 秒切入传 `9.0`）、`bgm_volume=0.22`、`bgm_ducking=True` 明确传给 `video-editor`。若用户在已有混剪基础上**仅追加/更换 BGM 或调音量**，严禁重派 `script-researcher` 重新编剧，直接复用原 `plan_filename` 派 `video-editor` 重渲染即可！
 4. 【完整交付模板（强制要求，不得偷懒省略！）】确认 `video-editor` 返回 `ok=true` 后，最终回复必须包含以下完整信息：
    - **成片概览**：输出文件名、Windows 完整路径、实测时长、文件大小（混剪需同时列出计划文件路径 `/plans/xxx.json`）。
    - **单片剪辑 / GIF**：必须列出最终裁剪的 `[start_sec, end_sec]` 精确时间锚点、片段内核心逐句台词清单及前后边界说明。
@@ -101,7 +102,7 @@ def create_movie_editor_agent():
             thinking_budget=coord_budget,
             max_tokens=8192,
         ),
-        tools=[list_movies],
+        tools=[list_movies, list_bgms],
         subagents=build_subagents(),
         backend=backend,
         memory=memory_files or None,

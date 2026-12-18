@@ -9,9 +9,12 @@ import tempfile
 from langchain_core.tools import tool
 
 from movie_editor_agent.config import (
+    BGM_DATA_DIR,
     OUTPUT_DIR,
     WORKSPACE_DIR,
+    discover_bgms,
     ensure_directories,
+    resolve_bgm,
     resolve_movie,
 )
 
@@ -544,15 +547,163 @@ def export_gif(
 
 
 @tool
+def list_bgms() -> str:
+    """列出本地 BGM 曲库（data/bgm_data/）中所有可用的背景音乐文件及其实测时长。"""
+    ensure_directories()
+    bgms = discover_bgms()
+    items = []
+    for name, path in bgms.items():
+        dur_sec = None
+        try:
+            dur_sec = round(_probe_summary(path)["duration_sec"], 2)
+        except Exception:
+            pass
+        items.append(
+            {
+                "bgm_name": name,
+                "filename": path.name,
+                "duration_sec": dur_sec,
+                "duration_str": _format_seconds(dur_sec) if dur_sec is not None else None,
+            }
+        )
+    return json.dumps(
+        {
+            "ok": True,
+            "bgm_dir": str(BGM_DATA_DIR),
+            "total": len(items),
+            "bgms": items,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+def _mix_bgm_into_video(
+    src_video: Path,
+    dst_video: Path,
+    bgm_path: Path,
+    bgm_start_sec: float,
+    bgm_volume: float,
+    bgm_ducking: bool,
+) -> tuple[bool, str]:
+    """将指定 BGM 从 bgm_start_sec 切入混音进视频（-c:v copy 无损画面，自动响度对齐 + 侧链闪避保人声）。"""
+    video_dur = _probe_summary(src_video)["duration_sec"]
+    bgm_dur = _probe_summary(bgm_path)["duration_sec"]
+
+    if bgm_start_sec < 0 or bgm_start_sec >= max(0.0, bgm_dur - 0.5):
+        return (
+            False,
+            f"BGM 切入点 bgm_start_sec={bgm_start_sec}s 越界（该音频总时长 {bgm_dur:.2f}s）。",
+        )
+
+    safe_vol = max(0.05, min(0.5, float(bgm_volume)))
+    fade_in = min(0.15, video_dur * 0.1)
+    fade_out = min(0.9, video_dur * 0.2)
+    fade_out_st = max(0.0, video_dur - fade_out)
+
+    remaining_bgm = bgm_dur - bgm_start_sec
+    cmd = ["ffmpeg", "-y", "-i", str(src_video)]
+
+    if remaining_bgm >= video_dur + 0.5:
+        cmd.extend(
+            [
+                "-ss",
+                f"{bgm_start_sec:.3f}",
+                "-t",
+                f"{video_dur + 0.5:.3f}",
+                "-i",
+                str(bgm_path),
+            ]
+        )
+        bgm_prep = (
+            "[1:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            "asetpts=PTS-STARTPTS,"
+            f"loudnorm=I=-16:TP=-1.5:LRA=11,volume={safe_vol:.3f},"
+            f"atrim=0:{video_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d={fade_in:.3f},"
+            f"afade=t=out:st={fade_out_st:.3f}:d={fade_out:.3f}[bgm_low]"
+        )
+    else:
+        cmd.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
+        bgm_prep = (
+            f"[1:a]atrim=start={bgm_start_sec:.3f},asetpts=PTS-STARTPTS,"
+            f"atrim=0:{video_dur:.3f},asetpts=PTS-STARTPTS,"
+            "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"loudnorm=I=-16:TP=-1.5:LRA=11,volume={safe_vol:.3f},"
+            f"afade=t=in:st=0:d={fade_in:.3f},"
+            f"afade=t=out:st={fade_out_st:.3f}:d={fade_out:.3f}[bgm_low]"
+        )
+
+    if bgm_ducking:
+        filter_complex = (
+            "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            "asetpts=PTS-STARTPTS,asplit=2[dlg_main][dlg_sc];"
+            f"{bgm_prep};"
+            "[bgm_low][dlg_sc]sidechaincompress=threshold=0.04:ratio=3.5:attack=25:release=250:makeup=1[bgm_duck];"
+            "[dlg_main][bgm_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+            "alimiter=limit=0.95[outa]"
+        )
+    else:
+        filter_complex = (
+            "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            "asetpts=PTS-STARTPTS[dlg_main];"
+            f"{bgm_prep};"
+            "[dlg_main][bgm_low]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+            "alimiter=limit=0.95[outa]"
+        )
+
+    cmd.extend(
+        [
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "0:v:0",
+            "-map",
+            "[outa]",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(dst_video),
+        ]
+    )
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "FFmpeg BGM 混音超时（>120秒）。"
+
+    if proc.returncode != 0 or not dst_video.exists() or dst_video.stat().st_size == 0:
+        return False, f"FFmpeg BGM 混音失败: {proc.stderr[-500:]}"
+    return True, ""
+
+
+@tool
 def render_mashup_clips(
     clips: list[dict] | None = None,
     output_filename: str = "mashup_dialogue.mp4",
     pad_before: float = 0.12,
     pad_after: float = 0.18,
     plan_filename: str = "",
+    bgm_name: str = "",
+    bgm_start_sec: float = 0.0,
+    bgm_volume: float = 0.22,
+    bgm_ducking: bool = True,
 ) -> str:
-    """将多部不同电影的短台词片段一步到位渲染成【0秒极速硬切】的隔剧对话混剪视频。
-    自动完成：满屏 16:9 (1280x720) 无黑边统一画幅、loudnorm 人声响度统一、20ms 音频防爆音微淡化、自动清理临时文件。
+    """将多部不同电影的短台词片段一步到位渲染成【0秒极速硬切】的隔剧对话混剪视频（可选叠加 BGM 与自动人声闪避）。
+    自动完成：满屏 16:9 (1280x720) 无黑边统一画幅、loudnorm 人声响度统一、20ms 音频防爆音微淡化、可选 BGM 混音与侧链闪避、自动清理临时文件。
     强烈推荐直接传入已校验落盘的 `plan_filename`（如 "cross_movie_argue.json"），无需手动复制冗长的 clips 列表！
 
     Args:
@@ -561,8 +712,17 @@ def render_mashup_clips(
         pad_before: 每句开头前保留的极短缓冲秒数（0.0~0.5，默认 0.12 秒，防快起音吞首字）。
         pad_after: 每句结尾后保留的极短缓冲秒数（0.0~0.5，默认 0.18 秒，防快语速吞尾字）。
         plan_filename: 推荐！/plans/ 目录下的混剪计划文件名（如 "cross_movie_argue.json"），直接从磁盘完整读取。
+        bgm_name: 可选，BGM 名称（来自 list_bgms，如 "LOSER_BGM"）；留空则不加背景音乐。
+        bgm_start_sec: 可选，BGM 音频自身的切入起始秒数（默认 0.0；例如传 9.0 表示从音频第 9 秒对齐视频第 0 秒开始播放）。
+        bgm_volume: 可选，BGM 响度归一化后的相对音量比例（0.05~0.50，默认 0.22，约比人声低 13dB，确保绝不盖过电影台词）。
+        bgm_ducking: 可选，是否开启人声侧链自动闪避（默认 True：人物开口说话时自动进一步压低 BGM，换气间隙鼓点回升）。
     """
     resolved_clips = clips
+    eff_bgm_name = (bgm_name or "").strip()
+    eff_bgm_start = float(bgm_start_sec)
+    eff_bgm_vol = float(bgm_volume)
+    eff_bgm_duck = bool(bgm_ducking)
+
     if plan_filename and plan_filename.strip():
         cleaned = plan_filename.strip().replace("\\", "/")
         for prefix in ("/plans/", "plans/"):
@@ -588,6 +748,16 @@ def render_mashup_clips(
                 pad_before = float(assembly["pad_before"])
             if "pad_after" in assembly and pad_after == 0.18:
                 pad_after = float(assembly["pad_after"])
+            # 若调用未显式传入 bgm_name，则自动继承计划文件里记录的 BGM 配置
+            plan_bgm = assembly.get("bgm")
+            if not eff_bgm_name and isinstance(plan_bgm, dict) and plan_bgm.get("name"):
+                eff_bgm_name = str(plan_bgm["name"]).strip()
+                if bgm_start_sec == 0.0 and "start_sec" in plan_bgm:
+                    eff_bgm_start = float(plan_bgm["start_sec"])
+                if bgm_volume == 0.22 and "volume" in plan_bgm:
+                    eff_bgm_vol = float(plan_bgm["volume"])
+                if "ducking" in plan_bgm:
+                    eff_bgm_duck = bool(plan_bgm["ducking"])
         if (not output_filename or output_filename == "mashup_dialogue.mp4") and plan_data.get("final_output"):
             output_filename = str(plan_data["final_output"])
 
@@ -600,13 +770,31 @@ def render_mashup_clips(
             ensure_ascii=False,
         )
 
+    # 预先校验 BGM 文件与切入点（快速失败，避免白跑几十秒视频渲染）
+    canonical_bgm: str | None = None
+    bgm_path: Path | None = None
+    if eff_bgm_name:
+        try:
+            canonical_bgm, bgm_path = resolve_bgm(eff_bgm_name)
+            bgm_info = _probe_summary(bgm_path)
+            if eff_bgm_start < 0 or eff_bgm_start >= max(0.0, bgm_info["duration_sec"] - 0.5):
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "error": f"BGM 切入点 bgm_start_sec={eff_bgm_start}s 越界（{canonical_bgm} 总时长 {bgm_info['duration_sec']:.2f}s）。",
+                    },
+                    ensure_ascii=False,
+                )
+        except Exception as e:
+            return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
+
     clips = resolved_clips
 
     safe_pad_b = max(0.0, min(0.5, float(pad_before)))
     safe_pad_a = max(0.0, min(0.5, float(pad_after)))
     out_path = _safe_output_path(output_filename, "mashup_dialogue", ".mp4")
 
-    # 1. 预先校验全部片段的电影路径与时间边界
+    # 1. 预先校验全部片段的电影路径与时间边界（若计划含静音间隙，自动限幅防止吞入相邻句字头）
     validated = []
     duration_cache: dict[str, float] = {}
     for idx, c in enumerate(clips):
@@ -624,8 +812,21 @@ def render_mashup_clips(
             duration_cache[m_name] = _probe_summary(v_path)["duration_sec"]
         total_dur = duration_cache[m_name]
 
-        cut_start = max(0.0, s_sec - safe_pad_b)
-        cut_end = min(total_dur, e_sec + safe_pad_a)
+        gap_b = c.get("gap_before_sec")
+        gap_a = c.get("gap_after_sec")
+        eff_pad_b = (
+            min(safe_pad_b, max(0.04, float(gap_b) * 0.65))
+            if isinstance(gap_b, (int, float)) and gap_b >= 0
+            else safe_pad_b
+        )
+        eff_pad_a = (
+            min(safe_pad_a, max(0.04, float(gap_a) * 0.65))
+            if isinstance(gap_a, (int, float)) and gap_a >= 0
+            else safe_pad_a
+        )
+
+        cut_start = max(0.0, s_sec - eff_pad_b)
+        cut_end = min(total_dur, e_sec + eff_pad_a)
         seg_dur = round(cut_end - cut_start, 3)
         if seg_dur <= 0.15 or seg_dur > 15.0:
             return json.dumps(
@@ -709,6 +910,7 @@ def render_mashup_clips(
             "\n".join(f"file '{p.name}'" for p in seg_files),
             encoding="utf-8",
         )
+        merge_target = (tmp_path / "merged_no_bgm.mp4") if bgm_path else out_path
         merge_cmd = [
             "ffmpeg",
             "-y",
@@ -722,7 +924,7 @@ def render_mashup_clips(
             "copy",
             "-movflags",
             "+faststart",
-            str(out_path),
+            str(merge_target),
         ]
         proc = subprocess.run(
             merge_cmd,
@@ -733,7 +935,7 @@ def render_mashup_clips(
             errors="replace",
             timeout=90,
         )
-        if proc.returncode != 0 or not out_path.exists():
+        if proc.returncode != 0 or not merge_target.exists():
             return json.dumps(
                 {
                     "ok": False,
@@ -743,16 +945,40 @@ def render_mashup_clips(
                 ensure_ascii=False,
             )
 
+        # 4. 可选叠加 BGM（-c:v copy 无损画面 + loudnorm 响度统一 + 侧链自动闪避保人声）
+        if bgm_path:
+            ok_mix, mix_err = _mix_bgm_into_video(
+                src_video=merge_target,
+                dst_video=out_path,
+                bgm_path=bgm_path,
+                bgm_start_sec=eff_bgm_start,
+                bgm_volume=eff_bgm_vol,
+                bgm_ducking=eff_bgm_duck,
+            )
+            if not ok_mix:
+                return json.dumps(
+                    {"ok": False, "error": mix_err},
+                    ensure_ascii=False,
+                )
+
     actual_dur = round(_probe_summary(out_path)["duration_sec"], 2)
+    result_payload: dict = {
+        "ok": True,
+        "output_filename": out_path.name,
+        "output_path": str(out_path),
+        "clip_count": len(validated),
+        "actual_duration_sec": actual_dur,
+        "file_size_kb": round(out_path.stat().st_size / 1024, 1),
+    }
+    if canonical_bgm:
+        result_payload["bgm"] = {
+            "bgm_name": canonical_bgm,
+            "bgm_start_sec": eff_bgm_start,
+            "bgm_volume": round(max(0.05, min(0.5, eff_bgm_vol)), 3),
+            "bgm_ducking": eff_bgm_duck,
+        }
     return json.dumps(
-        {
-            "ok": True,
-            "output_filename": out_path.name,
-            "output_path": str(out_path),
-            "clip_count": len(validated),
-            "actual_duration_sec": actual_dur,
-            "file_size_kb": round(out_path.stat().st_size / 1024, 1),
-        },
+        result_payload,
         ensure_ascii=False,
         indent=2,
     )

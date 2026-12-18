@@ -59,6 +59,7 @@ SCRIPT_TOOLS = {
     "save_mashup_plan",
 }
 VIDEO_TOOLS = {
+    "list_bgms",
     "get_video_info",
     "cut_video_clip",
     "concat_video_clips",
@@ -850,6 +851,11 @@ def api_chat_stream(req: ChatRequest):
 
                             # 主导演不再调用工具时，其输出即为最终答复
                             if not is_subagent and not has_tools and text:
+                                # 兜底清理部分思考模型在预算耗尽时泄露到正文的残留 </think> 前缀
+                                if "</think>" in text:
+                                    cleaned_text = text.split("</think>", 1)[1].strip()
+                                    if cleaned_text:
+                                        text = cleaned_text
                                 final_answer = text
                                 trace_logger.record_final_answer(final_answer)
                                 yield _sse("final_answer", {"text": final_answer})

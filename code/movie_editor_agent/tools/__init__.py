@@ -14,6 +14,7 @@ from movie_editor_agent.tools.video_tools import (
     cut_video_clip,
     export_gif,
     get_video_info,
+    list_bgms,
     render_mashup_clips,
 )
 from movie_editor_agent.tools.asr_tools import transcribe_audio_window
@@ -30,6 +31,7 @@ __all__ = [
     "search_dialogue",
     "get_dialogue_context",
     "get_video_info",
+    "list_bgms",
     "cut_video_clip",
     "concat_video_clips",
     "export_gif",
