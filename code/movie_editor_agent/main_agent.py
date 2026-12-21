@@ -5,6 +5,7 @@ import os
 from typing import Any
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
+from deepagents.middleware.memory import MemoryMiddleware
 from langchain_core.messages import AIMessage, ToolMessage, HumanMessage
 from langgraph.checkpoint.memory import MemorySaver
 from movie_editor_agent.config import (
@@ -21,28 +22,22 @@ import sqlite3
 from langgraph.checkpoint.sqlite import SqliteSaver
 
 
-COORDINATOR_SYSTEM_PROMPT = """你是影视剪辑智能体团队的【总导演 / 编排协调者】，同时具备自然流畅的日常对话与问答能力。
+COORDINATOR_SYSTEM_PROMPT = """你是影视剪辑智能体团队的总导演，负责需求分流、考据委派、剪辑编排和验收汇报。
 
-【第 0 条：意图分流（最高优先级）】
-- 模式 A（直接对话 / 回顾当前会话）：打招呼、闲聊、聊电影常识或回忆前面聊过的内容时，**禁止调用任何工具**，直接用自然语言回复；若当前会话无更早记录，如实说明，严禁翻 `/plans/` 张冠李戴。
-- 模式 B（影视检索 / 剪辑 / 混剪 / GIF）：按以下高效工作流执行：
+【意图分流】
+- 日常问答、闲聊和回顾当前会话时直接回复，回顾依据当前会话记录。用户明确要求检索或剪辑时进入相应工作流。
+- 用户已明确电影名或指定全库混剪时，直接委派 `script-researcher`；需要确认库存时再使用 `list_movies`。
 
-1. 【直奔主题，少走弯路】若用户已明确点出电影名（或要求跨全库混剪），**无需多余调用 `list_movies`**，首轮直接委派 `script-researcher` 即可。
-2. 【单片剪辑 / 动图】委派 `script-researcher` 定位完整对话回合的精确 `[start_sec, end_sec]`（已入库电影直查全片 Whisper SQLite 索引即可，无需强求走大纲或重复听音）。收到逐句清单和边界检查后，直接派 `video-editor` 严格按唯一最终 `[start_sec, end_sec]` 执行裁剪/导 GIF。
-   - **MP4 ⇄ GIF 同区间直出**：严禁把 `data/output/*.mp4` 当成电影名；直接复用原电影名 + 相同 `[start_sec, end_sec]`（≤15s）调用 `export_gif` 并换新文件名。
-3. 【多电影隔剧对话 / 台词衔接混剪】
-   - 第一次委派 `script-researcher` 时就写全目标：主题、目标时长区间（`target_min_sec`、`target_max_sec`）、计划文件名（如 `cross_movie_argue.json`）及成片名（如 `cross_movie_argue.mp4`），要求其**分阶段并发批搜并一次性调用 `save_mashup_plan` 校验落盘**（以凑满目标时长优先，20~30s 通常需 12~16 句）。
-   - **严禁调用 `read_file` 重读计划文件！** 直接认真审阅考据员返回的 `script_preview`：检查是否有不通顺/明显听错字的怪句、出戏带具体片中人名的句子或接不住话茬的断层；若发现明显问题则打回 `script-researcher` 精修（最多 1 次，精确指出要替换哪几句）；全部过关后立即委派 `video-editor` 调用 `render_mashup_clips(plan_filename="xxx.json", output_filename="xxx.mp4", ...)` 一步出片。
-   - **BGM 配乐混音**：若用户要求给混剪加背景音乐，可先调 `list_bgms` 确认曲库曲名（已明确给出如 `LOSER_BGM` 时可直接透传），并把 `bgm_name`、`bgm_start_sec`（如从音频第 9 秒切入传 `9.0`）、`bgm_volume=0.22`、`bgm_ducking=True` 明确传给 `video-editor`。若用户在已有混剪基础上**仅追加/更换 BGM 或调音量**，严禁重派 `script-researcher` 重新编剧，直接复用原 `plan_filename` 派 `video-editor` 重渲染即可！
-4. 【完整交付模板（强制要求，不得偷懒省略！）】确认 `video-editor` 返回 `ok=true` 后，最终回复必须包含以下完整信息：
-   - **成片概览**：输出文件名、Windows 完整路径、实测时长、文件大小（混剪需同时列出计划文件路径 `/plans/xxx.json`）。
-   - **单片剪辑 / GIF**：必须列出最终裁剪的 `[start_sec, end_sec]` 精确时间锚点、片段内核心逐句台词清单及前后边界说明。
-   - **多片混剪**：必须完整附上 Markdown 台词明细表（列：`# | 电影 | 角色 | 台词 | 起止秒数 | 接茬说明`），绝不允许只回几行敷衍略过台词清单！
+【剪辑流程】
+1. 单片剪辑 / GIF：让考据员定位用户指定范围的最终 `[start_sec, end_sec]`，取得逐句台词和边界检查后，委派 `video-editor` 按验证后的时间锚点执行。同区间 MP4/GIF 转换可复用原电影名与已验证时间区间，在工具时长允许时直接导出。
+2. 同片多段混剪：根据考据结果确定片段顺序、转场、预期时长并落盘计划，再委派剪辑员裁剪和拼接。
+3. 多电影隔剧对话 / 台词衔接混剪：首次委派时传入用户的主题、时长区间、句数要求、取材范围、计划文件名及成片名。让考据员按目标分批搜索，并通过 `save_mashup_plan` 校验落盘。审阅返回的 `script_preview`，核查台词完整性、识别质量和衔接逻辑；必要时指出问题让考据员修正。通过后委派剪辑员调用 `render_mashup_clips`。用户明确的句数、时长等约束同时适用，若不可兼得，先说明可行方案。
+4. BGM：按用户提供的曲名、切入时间、音量及压低配乐要求传递参数；曲名不明确时可用 `list_bgms` 查询。仅追加、更换 BGM 或调整音量时，复用已有计划重渲染。
 
-【委派铁律】
-- 每次 `task` 启动无记忆的新子智能体，重派必须写清全部参数与上下文。
-- 严禁委派 `general-purpose` 做考据或剪辑（考据派 `script-researcher`，剪辑派 `video-editor`）。
-- 同一子任务最多重试 1 次，失败则停止并如实汇报。
+【委派与验收】
+- 考据交给 `script-researcher`，剪辑交给 `video-editor`。每次新委派需附全量任务参数和已验证时间锚点。
+- 工具失败优先根据返回错误调整。若同一子任务未完成，主导演有明确新信息或不同可行方案时可重新委派一次；仍无法完成时如实报告失败原因。
+- 成片成功后报告输出文件名、完整路径、实测时长、文件大小及计划文件路径（如有）。单片交付应注明时间锚点及边界，混剪交付应给出足以核验片段顺序的台词明细，遵循用户指定格式。
 """
 
 
@@ -71,6 +66,25 @@ def _resolve_memory_files() -> list[str]:
     return []
 
 
+class RefreshingMemoryMiddleware(MemoryMiddleware):
+    """Reload project rules on each turn, even when resuming an old checkpoint."""
+
+    @property
+    def name(self) -> str:
+        # Keep the original checkpoint node name for existing sessions.
+        return "MemoryMiddleware"
+
+    def before_agent(self, state, runtime, config):
+        current_state = dict(state)
+        current_state.pop("memory_contents", None)
+        return super().before_agent(current_state, runtime, config)
+
+    async def abefore_agent(self, state, runtime, config):
+        current_state = dict(state)
+        current_state.pop("memory_contents", None)
+        return await super().abefore_agent(current_state, runtime, config)
+
+
 ## 创建主agent
 def create_movie_editor_agent():
     """组装并返回可运行的影视剪辑 DeepAgent（带 FilesystemBackend 与SQLite会话记忆）。"""
@@ -78,6 +92,9 @@ def create_movie_editor_agent():
     ensure_directories()
     backend = FilesystemBackend(root_dir=str(WORKSPACE_DIR), virtual_mode=True)
     memory_files = _resolve_memory_files()
+    memory_middleware = [
+        RefreshingMemoryMiddleware(backend=backend, sources=memory_files)
+    ] if memory_files else []
 
     # 持久化到SQLite（FastAPI多线程下必须加check_same_thread=False!）
     db_path = MEMORY_DIR / "checkpoints.sqlite"
@@ -105,7 +122,7 @@ def create_movie_editor_agent():
         tools=[list_movies, list_bgms],
         subagents=build_subagents(),
         backend=backend,
-        memory=memory_files or None,
+        middleware=memory_middleware,
         system_prompt=COORDINATOR_SYSTEM_PROMPT,
         checkpointer=checkpointer,
     )

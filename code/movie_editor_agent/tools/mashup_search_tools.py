@@ -413,17 +413,17 @@ def save_mashup_plan(
     校验通过后一次性写入 `/plans/<plan_filename>` 并返回完整剧本预览。
 
     Args:
-        plan_filename: 计划文件名，例如 "cross_movie_argue.json"。
+        plan_filename: 本次任务的计划文件名。
         title: 混剪标题。
         items: 按播放顺序排列的台词清单（至少 2 条），每项为字典：
-               {"line_uid": "老炮儿:1391", "reply_to": "如何接住上一句"}（跨相邻句可加 "end_line_uid"）。
-        output_filename: 预期输出成片名，例如 "cross_movie_argue.mp4"。
-        target_min_sec: 目标最小时长（秒，如 20.0；不限填 0）。
-        target_max_sec: 目标最大时长（秒，如 30.0；不限填 0）。
+               {"line_uid": "真实索引台词ID", "reply_to": "如何接住上一句"}（跨相邻句可加 "end_line_uid"）。
+        output_filename: 本次任务的预期输出成片名。
+        target_min_sec: 用户指定的目标最小时长（秒；不限填 0）。
+        target_max_sec: 用户指定的目标最大时长（秒；不限填 0）。
         pad_before: 每句前缓冲秒数（默认 0.12，防止快起音吞首字）。
         pad_after: 每句后缓冲秒数（默认 0.18，避免快语速吞尾字）。
         require_adjacent_different_movies: 是否强制相邻两句不同电影（默认 True）。
-        bgm_name: 可选，混剪配乐名称（如 "LOSER_BGM"）；留空表示不配背景音乐。
+        bgm_name: 可选，用户要求或 `list_bgms` 确认的配乐名称；留空表示不配背景音乐。
         bgm_start_sec: 可选，BGM 从音频自身第几秒开始切入（对齐视频 0 秒，默认 0.0）。
         bgm_volume: 可选，BGM 相对音量（0.05~0.50，默认 0.22，低于电影台词）。
         bgm_ducking: 可选，是否开启人声自动闪避（默认 True）。

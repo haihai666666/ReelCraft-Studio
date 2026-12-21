@@ -160,7 +160,7 @@ def transcribe_audio_window(
     end_sec: float,
 ) -> str:
     """对电影指定时间窗口的真实音轨做本地 Whisper 毫秒级听音精校（兜底工具）。
-    【省 Token 规则】若 `get_dialogue_context` 已返回 `asr_verified: true`（影片已入全片精确库），请直接采用其毫秒级起止时间，严禁重复调用本工具！仅对未入库新电影或疑似漏词区间才调用一次。
+    若 `get_dialogue_context` 返回 `asr_verified: true` 且当前切点证据充足，直接复用已验证起止时间。仅对未入库、疑似漏词或切点证据不足的必要区间调用本工具。
 
     Args:
         movie_name: 电影名称，例如 "夏洛特烦恼"。

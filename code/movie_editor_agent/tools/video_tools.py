@@ -704,16 +704,16 @@ def render_mashup_clips(
 ) -> str:
     """将多部不同电影的短台词片段一步到位渲染成【0秒极速硬切】的隔剧对话混剪视频（可选叠加 BGM 与自动人声闪避）。
     自动完成：满屏 16:9 (1280x720) 无黑边统一画幅、loudnorm 人声响度统一、20ms 音频防爆音微淡化、可选 BGM 混音与侧链闪避、自动清理临时文件。
-    强烈推荐直接传入已校验落盘的 `plan_filename`（如 "cross_movie_argue.json"），无需手动复制冗长的 clips 列表！
+    优先传入已校验落盘的 `plan_filename`，也可直接提供片段列表。
 
     Args:
         clips: 可选，手动传入片段列表（至少 2 段），每项需含 movie_name、start_sec、end_sec；若已提供 plan_filename 可省略。
-        output_filename: 成片文件名，例如 "cross_movie_argue.mp4"。
+        output_filename: 用户指定或本次任务确定的成片文件名。
         pad_before: 每句开头前保留的极短缓冲秒数（0.0~0.5，默认 0.12 秒，防快起音吞首字）。
         pad_after: 每句结尾后保留的极短缓冲秒数（0.0~0.5，默认 0.18 秒，防快语速吞尾字）。
-        plan_filename: 推荐！/plans/ 目录下的混剪计划文件名（如 "cross_movie_argue.json"），直接从磁盘完整读取。
-        bgm_name: 可选，BGM 名称（来自 list_bgms，如 "LOSER_BGM"）；留空则不加背景音乐。
-        bgm_start_sec: 可选，BGM 音频自身的切入起始秒数（默认 0.0；例如传 9.0 表示从音频第 9 秒对齐视频第 0 秒开始播放）。
+        plan_filename: /plans/ 目录下本次使用的混剪计划文件名，直接从磁盘读取。
+        bgm_name: 可选，BGM 名称（来自 list_bgms）；留空则按计划设置处理。
+        bgm_start_sec: 可选，BGM 音频自身的切入起始秒数，对齐视频第 0 秒（默认 0.0）。
         bgm_volume: 可选，BGM 响度归一化后的相对音量比例（0.05~0.50，默认 0.22，约比人声低 13dB，确保绝不盖过电影台词）。
         bgm_ducking: 可选，是否开启人声侧链自动闪避（默认 True：人物开口说话时自动进一步压低 BGM，换气间隙鼓点回升）。
     """

@@ -22,8 +22,8 @@
 
 ReelCraft Studio 是一个面向本地电影素材库的智能剪辑工作台。输入自然语言需求（如定位某段台词名场面、制作多片段叠化混剪、截取表情包 GIF），系统会通过主控与两个专用子智能体协同完成定位、规划与剪辑输出：
 
-- **两阶段定位**：先通过电影分场大纲和台词文本粗定位候选区间，再调用本地 `faster-whisper` 对局部音频窗口重听精校，结合静音停顿规则确定入出点，解决原始台词文本漏字和秒级偏移导致的“半句话腰斩”问题。
-- **方案先落盘再执行**：多片段混剪任务会先在虚拟工作区生成结构化 JSON 分镜方案（`/plans/*.json`），记录台词依据、边界核查和叠化时长公式，再交由剪辑子智能体执行。
+- **索引优先定位**：有台词关键词时直接检索全片 Whisper SQLite 索引和上下文，模糊剧情才先看分场大纲。已验证且满足切点需求的时间锚点可直接复用，未入库、疑似漏词或切点存疑时再调用本地 `faster-whisper` 精校必要区间，结合静音边界确定入出点。
+- **方案先落盘再执行**：多片段混剪任务先生成结构化 JSON 分镜方案（`/plans/*.json`），记录台词依据、片段边界、转场与时长。跨电影混剪通过 `save_mashup_plan` 校验保存，再交由剪辑子智能体执行。
 - **工具结构化容错**：所有 FFmpeg/FFprobe 工具统一返回 JSON 状态（`ok` 与错误信息），超长裁剪、越界或转场冲突时由执行端根据报错信息自动调整参数重试。
 - **Web 剪辑工作台**：后端使用 FastAPI + SSE 实时推送各角色思考、工具调用和新生成媒体，前端支持视频内嵌播放（HTTP Range 拖动）、成品画廊、分镜计划检视以及基于 SQLite 的多轮会话持久化。
 
@@ -84,12 +84,12 @@ flowchart LR
 | 角色                                 | 模块                                    | 职责说明                                                                               |
 | :----------------------------------- | :-------------------------------------- | :------------------------------------------------------------------------------------- |
 | **主导演 (`Coordinator`)**           | `code/movie_editor_agent/main_agent.py` | 意图分流（日常问答与上下文追问不调用工具）、任务拆解、`/plans/` 方案落盘与验收汇报     |
-| **剧本考据员 (`script-researcher`)** | `code/movie_editor_agent/subagents.py`  | 全片大纲概览、关键词检索、上下文回溯与 `faster-whisper` 局部窗口词级精校，只考据不剪辑 |
+| **剧本考据员 (`script-researcher`)** | `code/movie_editor_agent/subagents.py`  | 索引优先检索、必要时大纲定位及局部听音精校、跨电影台词编排和计划校验 |
 | **剪辑执行师 (`video-editor`)**      | `code/movie_editor_agent/subagents.py`  | 读取元信息，严格按精校时间表或计划文件执行裁剪、叠化拼接、GIF 导出，并处理异常重试     |
 
 其他工程细节：
 
-- **多轮记忆持久化**：使用 LangGraph `SqliteSaver`（WAL 模式）保存会话快照，重启服务后仍可按 `thread_id` 恢复上下文并复用已精校的时间锚点。
+- **多轮记忆持久化**：使用 LangGraph `SqliteSaver`（WAL 模式）保存会话快照，重启服务后仍可按 `thread_id` 恢复上下文并复用已精校的时间锚点。每次新一轮执行重新读取当前 `agent_workspace/AGENTS.md`，历史对话和检查点保留。
 - **路径隔离与熔断**：DeepAgent 内置文件工具限定在虚拟工作区（`code/agent_workspace/`），视频输出强制做文件名清洗防止路径穿越；SSE 流式层对连续无效沙箱路径调用做了熔断保护。
 
 ---
@@ -100,7 +100,7 @@ flowchart LR
 ReelCraft-Studio/
 ├── code/
 │   ├── api_server.py                     # FastAPI + SSE 接口与静态资源挂载
-│   ├── 0.ipynb / 1_deepagent.ipynb       # 调试与实验 Notebook
+│   ├── 0.ipynb / 1_deepagent.ipynb       # 历史调试与实验 Notebook
 │   ├── agent_workspace/
 │   │   ├── AGENTS.md                     # 智能体团队工作守则
 │   │   └── plans/                        # 结构化 JSON 剪辑计划示例
@@ -183,6 +183,8 @@ LANGSMITH_TRACING=false
 LANGSMITH_API_KEY=
 LANGSMITH_PROJECT=reelcraft-studio
 ```
+
+`code/0.ipynb` 的实验接口专用变量（`WP_API_KEY`、`WP_base_url`）由本地 `code/.env.notebook` 读取，该文件和正式服务的 `.env` 均不纳入版本控制。
 
 ### 4. 准备本地素材与模型
 
