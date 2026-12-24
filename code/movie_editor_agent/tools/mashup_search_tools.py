@@ -15,6 +15,11 @@ from openai import OpenAI
 
 from movie_editor_agent.config import DATA_DIR, WORKSPACE_DIR, load_env, resolve_bgm
 from movie_editor_agent.dialogue_engine.retrieval import line_key, needs_timing_check
+from movie_editor_agent.dialogue_engine.timing import (
+    DIALOGUE_CLIP_RANGE,
+    dialogue_cut_bounds,
+    within_dialogue_duration,
+)
 from movie_editor_agent.tools.dialogue_tools import Source, validate_dialogue_rows
 
 INDEX_DIR = DATA_DIR / "index"
@@ -414,6 +419,7 @@ def save_mashup_plan(
 ) -> str:
     """【多电影台词混剪唯一专用落盘与硬校验工具】严禁使用 write_file/read_file 手写混剪 JSON！
     直接从 SQLite 索引库查取真实起止时间，校验重复台词、相邻撞片、切点、句尾标点和总时长，
+    每个片段的预计切片时长必须在 0.3～8.5 秒内，合并相邻台词时按合并后的片段计。
     校验通过后一次性写入 `/plans/<plan_filename>` 并返回完整剧本预览。
 
     Args:
@@ -537,6 +543,7 @@ def save_mashup_plan(
     used_text_keys: set[tuple[str, str]] = set()
     verified = set(verified_uids or ())
     errors: list[str] = []
+    estimated_durations: list[float] = []
 
     if dialogue_source is not None:
         if verified - all_uids_needed:
@@ -602,12 +609,23 @@ def save_mashup_plan(
             )
         if invalid_timing:
             continue
-        start_sec = span_rows[0][4]
-        end_sec = span_rows[-1][5]
+        start_sec = round(span_rows[0][4], 2)
+        end_sec = round(span_rows[-1][5], 2)
         dur = round(end_sec - start_sec, 2)
-        if dur <= 0 or round(end_sec, 2) <= round(start_sec, 2):
+        if dur <= 0:
             errors.append(f"第 {idx + 1} 段（{uid_label}）起止时间无效。")
             continue
+        cut_start, cut_end = dialogue_cut_bounds(
+            start_sec, end_sec, safe_pad_b, safe_pad_a, span_rows[0][7], span_rows[-1][8],
+        )
+        cut_duration = round(cut_end - cut_start, 3)
+        if not within_dialogue_duration(cut_duration):
+            errors.append(
+                f"第 {idx + 1} 段（{uid_label}）预计切片 {cut_duration:g} 秒，"
+                f"单段必须在 {DIALOGUE_CLIP_RANGE} 内，请更换完整台词。"
+            )
+        est_start, est_end = dialogue_cut_bounds(start_sec, end_sec, safe_pad_b, safe_pad_a)
+        estimated_durations.append(round(est_end - est_start, 3))
 
         if require_adjacent_different_movies and resolved_clips:
             prev_movie = resolved_clips[-1]["movie_name"]
@@ -625,8 +643,8 @@ def save_mashup_plan(
                 "scene": f"《{m_name}》{speaker}",
                 "quote": merged_text,
                 "text": merged_text,
-                "start_sec": round(start_sec, 2),
-                "end_sec": round(end_sec, 2),
+                "start_sec": start_sec,
+                "end_sec": end_sec,
                 "duration_sec": dur,
                 "gap_before_sec": span_rows[0][7],
                 "gap_after_sec": span_rows[-1][8],
@@ -636,9 +654,7 @@ def save_mashup_plan(
         )
 
     raw_total_sec = round(sum(c["duration_sec"] for c in resolved_clips), 2)
-    expected_duration_sec = round(
-        sum(c["duration_sec"] + safe_pad_b + safe_pad_a for c in resolved_clips), 2
-    )
+    expected_duration_sec = round(sum(estimated_durations), 2)
 
     all_clips_timed = len(resolved_clips) == len(expanded_ranges)
     if all_clips_timed and target_min_sec > 0 and expected_duration_sec < target_min_sec - 0.5:

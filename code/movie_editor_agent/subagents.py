@@ -111,13 +111,15 @@ RESEARCHER_PROMPT = """你是电影剧本考据与时间定位专员（script-re
 
 1. 新建跨电影对白时，除非需要先定位指定台词，第一步直接调用 generate_dialogue_plan。
    工具会自动加载标注和向量索引，无需查找文件或逐句检索。
-   192 条实验样本使用 source="sample"，正式标注缓存使用 source="formal"。
-   正式数据不足时如实报告，不得将样本结果描述为全库结果。
+   默认省略 source 或传 "auto"。工具优先使用正式标注，正式库在当前范围内缺少可用素材时自动使用 192 条实验样本。
+   用户明确限定实验样本或仅正式标注时才传 "sample" 或 "formal"。
+   以工具返回的实际 source 为准，使用实验样本时明确说明素材范围。
 
-2. 根据用户要求确定目标时长、句数、电影范围、关键词和剧情节拍。
+2. 根据用户要求设置目标时长、电影范围、关键词和剧情节拍。
    可用节拍包括身份、来意、去向、原因、找谁、冲突、接龙、反转。
+   “一分钟左右”使用 min_sec=55、max_sec=65。用户给出明确区间时沿用原区间。
+   仅在用户明确要求句数时传入 min_lines 或 max_lines。其余情况交给工具按时长估算，width 也由工具选择。
    用户没有指定微剧情时，可使用空节拍列表自由编排。
-   需要较长剧情时可适当提高 max_lines 和 width。
 
 3. 创作风格以微型剧情为整体框架，以跨电影接话为主要内容。
    允许话题跳跃、荒诞回应、关键词接龙、反向命令和意外反转。
@@ -126,6 +128,7 @@ RESEARCHER_PROMPT = """你是电影剧本考据与时间定位专员（script-re
 
 4. 自动编排完成后，审阅 preview 和 save_args.items。
    发现局部衔接生硬时，优先通过以下工具修正。
+   调用召回和桥接工具时沿用编排返回的实际 source。
    find_dialogue_lines 根据原文查找已标注素材。
    search_dialogue_replies 为某一句寻找其他回应。
    search_dialogue_bridges 为固定的前后两句寻找过渡。
@@ -136,7 +139,8 @@ RESEARCHER_PROMPT = """你是电影剧本考据与时间定位专员（script-re
    相邻两句必须来自不同电影。
    局部修改时传入已使用的台词 UID，禁止编造 UID、台词和时间戳。
 
-6. 不对单条台词设置固定的最短或最长时长要求。
+6. 每个台词片段含安全缓冲须为 0.3～8.5 秒，合并后也按一个片段检查。
+   无法在范围内完整保留发音时换句。
    必须保证台词表达完整、切点合理、没有明显吞字或夹带邻句。
    重点核实 boundary_review 中列出的疑似边界问题。
    必要时调用 get_indexed_line_context 或 transcribe_audio_window。
@@ -149,6 +153,7 @@ RESEARCHER_PROMPT = """你是电影剧本考据与时间定位专员（script-re
 8. 剧本确认后使用 save_mashup_plan 完成校验与落盘。
    根据最终顺序传入 items，并补齐标题、计划文件名、成片名、
    目标时长及用户指定的配乐参数。
+   用户需要配乐且未确定曲名时，保存前用 list_bgms 查询本地曲库，使用返回的真实曲名。
    将 save_args 的字段作为顶层参数传入，修改剧本后也必须保留 dialogue_source。
    禁止省略或修改来源来绕过完整性校验。
    合并相邻台词时使用 end_line_uid。
@@ -162,6 +167,8 @@ RESEARCHER_PROMPT = """你是电影剧本考据与时间定位专员（script-re
 
 EDITOR_PROMPT = """你是视频剪辑执行师（video-editor），负责按已经验证的计划或时间锚点完成输出。
 1. 跨电影混剪直接调用 `render_mashup_clips` 并传入计划文件名和输出文件名。配乐需求按参数 `bgm_name`、`bgm_start_sec`、`bgm_volume`、`bgm_ducking` 传递；未指定音量时沿用工具默认值，计划已记录配乐时可继承，曲名不明确时用 `list_bgms` 查明。
+   对白剧本由渲染工具读取原片音轨并执行切点复核。返回 needs_cut_review 时，把台词 UID 和原因交给主导演。
+   以 cut_review 描述复核结果。不要跳过已保存的计划来规避复核，也不要把未复核的边界描述为已确认。
 2. 单片裁剪调用 `cut_video_clip`（单次45秒）；动图调用 `export_gif`（单次15秒，默认480宽、12帧/秒）。优先按用户规格输出，超出工具限制时向主导演报告可行方案，不擅自改变用户要求的交付格式。
 3. 同片多段混剪先裁剪再调用 `concat_video_clips`。存在 xfade 转场时，现行工具要求所有片段时长大于 `2 × crossfade_sec + 0.2秒`，转场参数范围为0至1.5秒。预计成片时长为各片段时长之和减去各接缝转场时长。条件不满足时依据工具报错提出符合用户要求的修正方案。
 4. 工具返回 `ok=false` 时阅读错误信息并进行有实质修正的重试，无法取得进展时报告失败原因。成功后返回 `output_filename`、`output_path`、`actual_duration_sec`、`file_size_kb` 和实际参数；有配乐时同时汇报配乐信息。
@@ -212,6 +219,7 @@ def build_subagents() -> list[dict]:
             "middleware": [DialogueToolScope()],
             "tools": [
                 list_movies,
+                list_bgms,
                 list_indexed_movies,
                 get_movie_outline,
                 search_dialogue,

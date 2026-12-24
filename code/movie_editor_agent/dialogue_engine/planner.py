@@ -18,6 +18,12 @@ from .retrieval import (
     needs_timing_check,
     recall_next,
 )
+from .timing import (
+    DIALOGUE_CLIP_RANGE,
+    MAX_DIALOGUE_CLIP_SEC,
+    dialogue_cut_bounds,
+    within_dialogue_duration,
+)
 
 
 @dataclass(frozen=True)
@@ -57,6 +63,10 @@ class DialoguePlan:
         ]
 
 
+class NoDialoguePlan(ValueError):
+    """本次搜索未找到满足约束的对白。"""
+
+
 class _State(NamedTuple):
     path: tuple[Candidate, ...]
     elapsed: float
@@ -78,6 +88,7 @@ def _usable(line: DialogueLine, cfg: PlanConfig) -> bool:
         and math.isfinite(line.end_sec)
         and 0 <= line.start_sec < line.end_sec
         and round(line.start_sec, 2) < round(line.end_sec, 2)
+        and duration <= MAX_DIALOGUE_CLIP_SEC
         and (not needs_timing_check(text, duration) or line.uid in cfg.verified_uids)
     )
 
@@ -92,11 +103,6 @@ def _timings(lines: list[DialogueLine], cfg: PlanConfig):
     with closing(sqlite3.connect(uri, uri=True)) as db:
         gaps = {uid: (b, a) for uid, b, a in db.execute(sql)}
 
-    def pad(limit, gap):
-        if gap is None or gap < 0:
-            return limit
-        return min(limit, max(0.04, gap * 0.65))
-
     seconds, cuts = {}, {}
 
     for line in lines:
@@ -105,16 +111,15 @@ def _timings(lines: list[DialogueLine], cfg: PlanConfig):
             raise ValueError(f"原始台词库缺少 {uid}")
 
         before, after = gaps[uid]
-        raw = round(line.end_sec - line.start_sec, 2)
-
-        seconds[uid] = raw + cfg.pad_before + cfg.pad_after
-
-        start = max(
-            0.0,
-            round(line.start_sec, 2) - pad(cfg.pad_before, before),
+        start, end = round(line.start_sec, 2), round(line.end_sec, 2)
+        est_start, est_end = dialogue_cut_bounds(start, end, cfg.pad_before, cfg.pad_after)
+        cut_start, cut_end = dialogue_cut_bounds(
+            start, end, cfg.pad_before, cfg.pad_after, before, after,
         )
-        end = round(line.end_sec, 2) + pad(cfg.pad_after, after)
-        cuts[uid] = round(end - start, 3)
+        cut_duration = round(cut_end - cut_start, 3)
+        if within_dialogue_duration(cut_duration):
+            seconds[uid] = round(est_end - est_start, 3)
+            cuts[uid] = cut_duration
 
     return seconds, cuts
 
@@ -168,6 +173,8 @@ def plan_dialogue(
     if cfg.width < 1 or not all(0 <= p <= 0.5 for p in (cfg.pad_before, cfg.pad_after)):
         raise ValueError("搜索宽度或缓冲秒数无效")
     lines = [line for line in index.by_uid.values() if _usable(line, cfg)]
+    seconds, cuts = _timings(lines, cfg)
+    lines = [line for line in lines if line.uid in cuts]
 
     pool = build_index(lines, use_vectors=False)
     pool.vectors = index.vectors
@@ -175,13 +182,12 @@ def plan_dialogue(
 
     for uid in (cfg.start_uid, cfg.end_uid):
         if uid is not None and uid not in bank:
-            raise ValueError(f"指定台词不可用 {uid}")
+            raise ValueError(f"指定台词不可用 {uid}，请检查台词完整性及单段 {DIALOGUE_CLIP_RANGE} 的限制")
 
     if len({line.movie_name for line in lines}) < 2:
-        raise ValueError("至少需要两部有可用台词的电影")
+        raise ValueError(f"至少需要两部有可用台词的电影，单段时长需在 {DIALOGUE_CLIP_RANGE} 内")
 
     keys = {line.uid: _key(line) for line in lines}
-    seconds, cuts = _timings(lines, cfg)
 
     questions = [
         line
@@ -383,6 +389,6 @@ def plan_dialogue(
             break
 
     if best is None:
-        raise ValueError("当前搜索范围内没有满足节拍、时长和句数的方案")
+        raise NoDialoguePlan("当前搜索范围内没有满足节拍、时长和句数的方案")
 
     return best

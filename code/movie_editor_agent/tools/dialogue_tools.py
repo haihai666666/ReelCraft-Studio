@@ -1,16 +1,20 @@
 """跨电影对白工具，负责素材查询、候选召回、桥接搜索和自动编排。"""
 
 import json
+import math
 import sqlite3
 from contextlib import closing
+from dataclasses import replace
 from functools import lru_cache
+from statistics import median
 from typing import Literal
 
 from langchain_core.tools import tool
 
 from ..dialogue_engine.bridge import find_bridges
-from ..dialogue_engine.planner import PlanConfig, _usable, plan_dialogue
+from ..dialogue_engine.planner import NoDialoguePlan, PlanConfig, _usable, plan_dialogue
 from ..dialogue_engine.retrieval import (
+    DialogueIndex,
     INDEX_DIR,
     _plain,
     build_index,
@@ -23,6 +27,7 @@ from ..dialogue_engine.storage import DB_PATH, AnnotationConfig
 
 
 Source = Literal["sample", "formal"]
+PlanningSource = Literal["auto", "sample", "formal"]
 
 PROFILE = AnnotationConfig(
     model="deepseek-ai/DeepSeek-V3",
@@ -44,19 +49,28 @@ def _load(source, stamp):
     if source == "sample":
         lines = load_sample_lines()
     else:
-        lines = load_annotated_lines(PROFILE)
+        lines = load_annotated_lines(PROFILE) if DB_PATH.exists() else []
 
-    if not lines:
-        raise ValueError("当前数据源没有匹配标注，请检查模型、版本和标注进度")
-
-    return build_index(lines)
+    return build_index(lines, use_vectors=bool(lines))
 
 
-def _run(source, cfg, action, exclude_uids=None):
+def _run(source: PlanningSource, cfg, action, exclude_uids=None):
     """统一处理索引获取、素材筛选、去重和工具异常。"""
+    selected: Source = "formal" if source == "auto" else source
+    fallback_reason = None
     try:
-        base = _load(source, _stamp(source))
+        base = _load(selected, _stamp(selected))
+        if source == "auto":
+            formal_movies = {
+                line.movie_name for line in base.by_uid.values() if _usable(line, cfg)
+            }
+            if len(formal_movies) < 2:
+                fallback_reason = "当前范围内正式库没有至少两部电影的可用标注，已改用实验样本"
+                selected = "sample"
+                base = _load(selected, _stamp(selected))
         bank = base.by_uid
+        if not bank:
+            raise ValueError("当前数据源没有匹配标注，请检查模型、版本和标注进度")
 
         if set(cfg.verified_uids) - bank.keys():
             raise ValueError("verified_uids 包含当前数据源中不存在的 UID")
@@ -82,7 +96,7 @@ def _run(source, cfg, action, exclude_uids=None):
         pool = build_index(lines, use_vectors=False)
         pool.vectors = base.vectors
 
-        data = action(pool)
+        data = action(pool, selected)
 
         result = dict(
             ok=True,
@@ -103,10 +117,9 @@ def _run(source, cfg, action, exclude_uids=None):
             error=str(exc),
         )
 
-    return json.dumps(
-        dict(source=source, **result),
-        ensure_ascii=False,
-    )
+    if fallback_reason is not None:
+        result["fallback_reason"] = fallback_reason
+    return json.dumps(dict(source=selected, **result), ensure_ascii=False)
 
 
 def _row(line):
@@ -126,6 +139,8 @@ def validate_dialogue_rows(
 ) -> list[str]:
     """保存前核对所有台词的来源与原文，并重新检查单句的完整性。"""
     bank = _load(source, _stamp(source)).by_uid
+    if not bank:
+        raise ValueError("当前数据源没有匹配标注，请检查模型、版本和标注进度")
     cfg = PlanConfig(verified_uids=tuple(verified))
     errors = []
 
@@ -190,7 +205,7 @@ def find_dialogue_lines(
     movies 可指定允许使用的电影名称。
     """
 
-    def search(pool):
+    def search(pool, _source):
         word = _plain(keyword)
 
         if not word or not 1 <= top_k <= 20:
@@ -225,7 +240,7 @@ def search_dialogue_replies(
     playful 为 True 时允许反问认同和反向命令等趣味衔接。
     """
 
-    def search(pool):
+    def search(pool, _source):
         if not 1 <= top_k <= 20:
             raise ValueError("top_k 应在 1 到 20 之间")
 
@@ -273,7 +288,7 @@ def search_dialogue_bridges(
     end_reason 表示最后一条中间台词如何接到终点。
     """
 
-    def search(pool):
+    def search(pool, _source):
         if not 1 <= top_k <= 10 or not 0 <= min_middle <= max_middle <= 6:
             raise ValueError("top_k 取 1 到 10，中间句数取 0 到 6")
 
@@ -310,14 +325,57 @@ def search_dialogue_bridges(
     return _run(source, cfg, search, excluded)
 
 
+def _plan_for_duration(
+    pool: DialogueIndex,
+    cfg: PlanConfig,
+    max_lines: int | None,
+    width: int | None,
+):
+    """按素材时长估算句数，并在原约束内扩大一次搜索范围。"""
+    if not (
+        math.isfinite(cfg.min_sec)
+        and math.isfinite(cfg.max_sec)
+        and 0 <= cfg.min_sec <= cfg.max_sec
+    ):
+        raise ValueError("时长范围无效")
+
+    target = cfg.min_sec + (cfg.max_sec - cfg.min_sec) / 2
+    lines = tuple(pool.by_uid.values())
+    available = len({line_key(line.movie_name, line.text) for line in lines})
+    if max_lines is None:
+        if available < cfg.min_lines:
+            raise ValueError(f"当前范围只有 {available} 条不重复的可用台词")
+        typical_sec = median(line.end_sec - line.start_sec for line in lines)
+        # 用台词中位时长估算，并为短回应和剧情节拍留出一些句数。
+        estimate = math.ceil(min(available, 1.25 * target / typical_sec + 4))
+        initial_lines = max(cfg.min_lines, estimate)
+        wider_lines = min(available, math.ceil(initial_lines * 1.5))
+    else:
+        initial_lines = wider_lines = max_lines
+
+    if width is None:
+        initial_width = 48 if target < 30 else 80
+        wider_width = 128
+    else:
+        initial_width = wider_width = width
+    initial = replace(cfg, max_lines=initial_lines, width=initial_width)
+    wider = replace(cfg, max_lines=wider_lines, width=wider_width)
+    try:
+        return plan_dialogue(pool, initial)
+    except NoDialoguePlan:
+        if initial == wider:
+            raise
+        return plan_dialogue(pool, wider)
+
+
 @tool
 def generate_dialogue_plan(
-    source: Source = "sample",
+    source: PlanningSource = "auto",
     beats: list[str] | None = None,
     min_sec: float = 10.0,
     max_sec: float = 14.0,
     min_lines: int = 5,
-    max_lines: int = 48,
+    max_lines: int | None = None,
     movies: list[str] | None = None,
     keywords: list[str] | None = None,
     start_uid: str | None = None,
@@ -325,22 +383,24 @@ def generate_dialogue_plan(
     exclude_uids: list[str] | None = None,
     verified_uids: list[str] | None = None,
     playful: bool = True,
-    width: int = 48,
+    width: int | None = None,
     pad_before: float = 0.12,
     pad_after: float = 0.18,
 ) -> str:
     """自动编排一整段跨电影对白，返回剧本预览，暂不保存。
 
-    source 为 sample 时使用实验样本，formal 仅读正式标注缓存。
+    source 默认 auto，优先用正式标注。当前范围没有足够的可用正式标注时切换到实验样本。
+    source 显式指定 sample 或 formal 时只使用对应数据源。返回的 source 是实际使用的数据源。
     beats 可使用身份、来意、去向、原因、找谁、冲突、接龙、反转。
     beats 传空列表表示自由编排。
     min_sec 和 max_sec 控制目标总时长。
-    min_lines 和 max_lines 控制台词数量。
+    单个预计切片含安全缓冲须在 0.3～8.5 秒内。
+    min_lines 和 max_lines 控制台词数量。仅在用户要求限制句数时设置 max_lines，省略时按时长和素材自动估算。
     movies 限制电影取材范围，keywords 表示关键词偏好。
     start_uid 和 end_uid 可指定真实开场和结尾。
     exclude_uids 用于排除不满意或已经使用的素材。
     verified_uids 仅填写已经核实原片切点的 UID。
-    width 控制束搜索宽度，较长剧情可适当提高。
+    width 控制束搜索宽度，通常省略即可。搜索不到时，工具会自动扩大未指定的搜索参数，保留目标时长和节拍。
     boundary_review 为需要检查切点的台词列表。
     审稿后将 save_args 中的字段作为顶层参数传给 save_mashup_plan，保留 dialogue_source。
     """
@@ -355,20 +415,18 @@ def generate_dialogue_plan(
         min_sec=min_sec,
         max_sec=max_sec,
         min_lines=min_lines,
-        max_lines=max_lines,
         movies=tuple(movies or ()),
         keywords=tuple(keywords or ()),
         start_uid=start_uid,
         end_uid=end_uid,
         playful=playful,
-        width=width,
         pad_before=pad_before,
         pad_after=pad_after,
         verified_uids=tuple(verified_uids or ()),
     )
 
-    def generate(pool):
-        plan = plan_dialogue(pool, cfg)
+    def generate(pool, actual_source):
+        plan = _plan_for_duration(pool, cfg, max_lines, width)
 
         return {
             "saved": False,
@@ -379,7 +437,7 @@ def generate_dialogue_plan(
             "boundary_review": _boundary_review(plan),
             "save_args": {
                 "items": plan.items,
-                "dialogue_source": source,
+                "dialogue_source": actual_source,
                 "target_min_sec": min_sec,
                 "target_max_sec": max_sec,
                 "pad_before": pad_before,

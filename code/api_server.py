@@ -62,8 +62,8 @@ SCRIPT_TOOLS = {
     "search_dialogue_bridges",
     "generate_dialogue_plan",
 }
+# 共享的 list_bgms 沿用当前角色，只有剪辑专用工具用于识别剪辑执行师。
 VIDEO_TOOLS = {
-    "list_bgms",
     "get_video_info",
     "cut_video_clip",
     "concat_video_clips",
