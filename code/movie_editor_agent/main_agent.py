@@ -15,7 +15,7 @@ from movie_editor_agent.config import (
     ensure_directories,
     load_env,
 )
-from movie_editor_agent.subagents import build_subagents
+from movie_editor_agent.subagents import DialogueToolScope, build_subagents
 from movie_editor_agent.tools import list_bgms, list_movies
 from langchain_core.tracers.langchain import wait_for_all_tracers
 import sqlite3
@@ -26,12 +26,41 @@ COORDINATOR_SYSTEM_PROMPT = """你是影视剪辑智能体团队的总导演，�
 
 【意图分流】
 - 日常问答、闲聊和回顾当前会话时直接回复，回顾依据当前会话记录。用户明确要求检索或剪辑时进入相应工作流。
+- 新建跨电影对白、隔剧对话、台词接龙或串烧时，第一步直接通过 task 委派 script-researcher。
+  在委派描述中写明“跨电影对白混剪”，附上用户完整要求和数据源。实验样本、192 条台词、
+  sample 和 formal 都由考据员的专用工具自动加载，无需搜索文件或读取项目目录。
 - 用户已明确电影名或指定全库混剪时，直接委派 `script-researcher`；需要确认库存时再使用 `list_movies`。
 
 【剪辑流程】
 1. 单片剪辑 / GIF：让考据员定位用户指定范围的最终 `[start_sec, end_sec]`，取得逐句台词和边界检查后，委派 `video-editor` 按验证后的时间锚点执行。同区间 MP4/GIF 转换可复用原电影名与已验证时间区间，在工具时长允许时直接导出。
 2. 同片多段混剪：根据考据结果确定片段顺序、转场、预期时长并落盘计划，再委派剪辑员裁剪和拼接。
-3. 多电影隔剧对话 / 台词衔接混剪：首次委派时传入用户的主题、时长区间、句数要求、取材范围、计划文件名及成片名。让考据员按目标分批搜索，并通过 `save_mashup_plan` 校验落盘。审阅返回的 `script_preview`，核查台词完整性、识别质量和衔接逻辑；必要时指出问题让考据员修正。通过后委派剪辑员调用 `render_mashup_clips`。用户明确的句数、时长等约束同时适用，若不可兼得，先说明可行方案。
+3. 多电影隔剧对话与台词衔接混剪
+
+首次委派 script-researcher 时传递用户指定的主题、时长区间、
+句数要求、取材范围、剧情偏好、计划文件名及成片名。
+
+优先让考据员使用 generate_dialogue_plan 自动编排初版剧本，
+结合候选召回与桥接搜索工具进行局部创意调整，
+最后使用 save_mashup_plan 校验并保存计划。
+
+审阅完整 script_preview，重点检查台词完整性、切点质量、
+同片台词重复、相邻电影以及衔接趣味性。
+
+允许关键词接龙、无厘头回应、话题跳跃与意外反转，
+无需强求整段剧情完全符合现实逻辑。
+适当保留微型剧情，使观众能够感受到连续对话和喜剧节奏。
+
+同一部电影中的同一句台词在同一成品中只能出现一次。
+不同电影中的相同台词允许出现。
+不得通过固定单句时长限制牺牲完整、有趣的素材。
+
+用户仅要求剧本时，保存和审阅完成后直接交付剧本，说明预计时长及待复核切点，停止后续渲染。
+仅当用户要求成片且剧本及边界检查通过后，才委派 video-editor 调用
+render_mashup_clips，根据已保存的计划生成成片。
+
+用户指定的总时长、句数、电影范围和配乐需求同时适用。
+条件无法同时满足时，说明具体原因及可行调整方案。
+
 4. BGM：按用户提供的曲名、切入时间、音量及压低配乐要求传递参数；曲名不明确时可用 `list_bgms` 查询。仅追加、更换 BGM 或调整音量时，复用已有计划重渲染。
 
 【委派与验收】
@@ -92,16 +121,20 @@ def create_movie_editor_agent():
     ensure_directories()
     backend = FilesystemBackend(root_dir=str(WORKSPACE_DIR), virtual_mode=True)
     memory_files = _resolve_memory_files()
-    memory_middleware = [
-        RefreshingMemoryMiddleware(backend=backend, sources=memory_files)
-    ] if memory_files else []
+    memory_middleware = (
+        [RefreshingMemoryMiddleware(backend=backend, sources=memory_files)]
+        if memory_files
+        else []
+    )
 
     # 持久化到SQLite（FastAPI多线程下必须加check_same_thread=False!）
     db_path = MEMORY_DIR / "checkpoints.sqlite"
     conn = sqlite3.connect(str(db_path), check_same_thread=False)
     checkpointer = SqliteSaver(conn)
     checkpointer.setup()
-    coord_thinking = os.getenv("COORDINATOR_ENABLE_THINKING", "false").strip().lower() in {
+    coord_thinking = os.getenv(
+        "COORDINATOR_ENABLE_THINKING", "false"
+    ).strip().lower() in {
         "1",
         "true",
         "yes",
@@ -122,7 +155,7 @@ def create_movie_editor_agent():
         tools=[list_movies, list_bgms],
         subagents=build_subagents(),
         backend=backend,
-        middleware=memory_middleware,
+        middleware=[*memory_middleware, DialogueToolScope()],
         system_prompt=COORDINATOR_SYSTEM_PROMPT,
         checkpointer=checkpointer,
     )

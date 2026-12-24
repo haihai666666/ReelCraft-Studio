@@ -25,6 +25,13 @@ from movie_editor_agent.tools.mashup_search_tools import (
     semantic_search_lines,
 )
 
+from movie_editor_agent.tools.dialogue_tools import (
+    find_dialogue_lines,
+    search_dialogue_replies,
+    search_dialogue_bridges,
+    generate_dialogue_plan,
+)
+
 __all__ = [
     "list_movies",
     "get_movie_outline",
@@ -41,4 +48,8 @@ __all__ = [
     "semantic_search_lines",
     "get_indexed_line_context",
     "save_mashup_plan",
+    "find_dialogue_lines",
+    "search_dialogue_replies",
+    "search_dialogue_bridges",
+    "generate_dialogue_plan",
 ]

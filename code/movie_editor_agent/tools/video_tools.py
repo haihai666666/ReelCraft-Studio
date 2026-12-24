@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
+import sqlite3
 import subprocess
-from pathlib import Path
 import tempfile
+from contextlib import closing
+from pathlib import Path
+
 from langchain_core.tools import tool
 
 from movie_editor_agent.config import (
@@ -17,6 +21,7 @@ from movie_editor_agent.config import (
     resolve_bgm,
     resolve_movie,
 )
+from movie_editor_agent.dialogue_engine.retrieval import INDEX_DIR, line_key
 
 MAX_CLIP_SECONDS = 45.0  # 单次裁剪时长上限（秒）
 MAX_GIF_SECONDS = 15.0  # 单次动图时长上限（秒）
@@ -690,6 +695,41 @@ def _mix_bgm_into_video(
     return True, ""
 
 
+def _check_dialogue_reuse(
+    validated: list[tuple[str, Path, float, float]],
+) -> None:
+    """切片覆盖至少一半原句时，按电影与标准化文本检查台词复用。"""
+    index_path = INDEX_DIR / "movie_lines.sqlite"
+    if not index_path.is_file():
+        return
+
+    sql = """
+        SELECT line_uid, text
+        FROM movie_lines
+        WHERE movie_name = :movie AND end_sec > start_sec
+          AND start_sec < :stop AND end_sec > :start
+          AND min(end_sec, :stop) - max(start_sec, :start)
+              >= (end_sec - start_sec) * 0.5
+    """
+    seen: dict[tuple[str, str], int] = {}
+    uri = index_path.as_uri() + "?mode=ro"
+    # FFmpeg 以毫秒接收起点和时长，为索引与切点的精度差留出 1 毫秒。
+    tolerance = 0.001
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        for idx, (movie, _, start, duration) in enumerate(validated, 1):
+            end = start + duration
+            params = {"movie": movie, "start": start - tolerance, "stop": end + tolerance}
+            for uid, text in db.execute(sql, params):
+                key = line_key(movie, text)
+                if key is None:
+                    continue
+                if key in seen:
+                    first = seen[key]
+                    location = f"第 {idx} 段内" if first == idx else f"第 {first}、{idx} 段"
+                    raise ValueError(f"{location}重复使用《{movie}》的台词「{text}」（{uid}）。")
+                seen[key] = idx
+
+
 @tool
 def render_mashup_clips(
     clips: list[dict] | None = None,
@@ -702,9 +742,9 @@ def render_mashup_clips(
     bgm_volume: float = 0.22,
     bgm_ducking: bool = True,
 ) -> str:
-    """将多部不同电影的短台词片段一步到位渲染成【0秒极速硬切】的隔剧对话混剪视频（可选叠加 BGM 与自动人声闪避）。
+    """将多部不同电影的台词片段渲染成【0秒极速硬切】的隔剧对话混剪视频（可选叠加 BGM 与自动人声闪避）。
     自动完成：满屏 16:9 (1280x720) 无黑边统一画幅、loudnorm 人声响度统一、20ms 音频防爆音微淡化、可选 BGM 混音与侧链闪避、自动清理临时文件。
-    优先传入已校验落盘的 `plan_filename`，也可直接提供片段列表。
+    优先传入已校验落盘的 `plan_filename`，也可直接提供片段列表。切片覆盖已索引台词至少一半时，检查同片重复。
 
     Args:
         clips: 可选，手动传入片段列表（至少 2 段），每项需含 movie_name、start_sec、end_sec；若已提供 plan_filename 可省略。
@@ -792,10 +832,9 @@ def render_mashup_clips(
 
     safe_pad_b = max(0.0, min(0.5, float(pad_before)))
     safe_pad_a = max(0.0, min(0.5, float(pad_after)))
-    out_path = _safe_output_path(output_filename, "mashup_dialogue", ".mp4")
 
     # 1. 预先校验全部片段的电影路径与时间边界（若计划含静音间隙，自动限幅防止吞入相邻句字头）
-    validated = []
+    validated: list[tuple[str, Path, float, float]] = []
     duration_cache: dict[str, float] = {}
     for idx, c in enumerate(clips):
         try:
@@ -828,15 +867,26 @@ def render_mashup_clips(
         cut_start = max(0.0, s_sec - eff_pad_b)
         cut_end = min(total_dur, e_sec + eff_pad_a)
         seg_dur = round(cut_end - cut_start, 3)
-        if seg_dur <= 0.15 or seg_dur > 15.0:
+        if not (
+            all(math.isfinite(t) for t in (s_sec, e_sec, total_dur, seg_dur))
+            and 0 <= s_sec < e_sec <= total_dur
+            and seg_dur > 0
+        ):
             return json.dumps(
                 {
                     "ok": False,
-                    "error": f"第 {idx + 1} 段《{m_name}》时长 {seg_dur}s 不合理（应在 0.15~15s 之间）。",
+                    "error": f"第 {idx + 1} 段《{m_name}》的时间无效或超出原片范围。",
                 },
                 ensure_ascii=False,
             )
         validated.append((m_name, v_path, cut_start, seg_dur))
+
+    try:
+        _check_dialogue_reuse(validated)
+    except (ValueError, sqlite3.Error) as exc:
+        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+
+    out_path = _safe_output_path(output_filename, "mashup_dialogue", ".mp4")
 
     # 2. 在临时目录逐段标准化（满屏 16:9 + loudnorm 响度统一 + 20ms 防爆音）再无损硬切拼接
     with tempfile.TemporaryDirectory() as tmp_dir:

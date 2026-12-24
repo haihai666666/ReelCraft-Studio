@@ -14,6 +14,8 @@ from langchain_core.tools import tool
 from openai import OpenAI
 
 from movie_editor_agent.config import DATA_DIR, WORKSPACE_DIR, load_env, resolve_bgm
+from movie_editor_agent.dialogue_engine.retrieval import line_key, needs_timing_check
+from movie_editor_agent.tools.dialogue_tools import Source, validate_dialogue_rows
 
 INDEX_DIR = DATA_DIR / "index"
 DB_PATH = INDEX_DIR / "movie_lines.sqlite"
@@ -407,9 +409,11 @@ def save_mashup_plan(
     bgm_start_sec: float = 0.0,
     bgm_volume: float = 0.22,
     bgm_ducking: bool = True,
+    verified_uids: list[str] | None = None,
+    dialogue_source: Source | None = None,
 ) -> str:
     """【多电影台词混剪唯一专用落盘与硬校验工具】严禁使用 write_file/read_file 手写混剪 JSON！
-    直接从 SQLite 索引库查取真实起止时间，自动拦截重复台词、相邻撞片、半截残句与时长不达标，
+    直接从 SQLite 索引库查取真实起止时间，校验重复台词、相邻撞片、切点、句尾标点和总时长，
     校验通过后一次性写入 `/plans/<plan_filename>` 并返回完整剧本预览。
 
     Args:
@@ -427,6 +431,8 @@ def save_mashup_plan(
         bgm_start_sec: 可选，BGM 从音频自身第几秒开始切入（对齐视频 0 秒，默认 0.0）。
         bgm_volume: 可选，BGM 相对音量（0.05~0.50，默认 0.22，低于电影台词）。
         bgm_ducking: 可选，是否开启人声自动闪避（默认 True）。
+        verified_uids: 可选，已用原片核实切点的台词 UID，只豁免异常语速筛查。
+        dialogue_source: 自动对白计划必传 save_args 中的 sample 或 formal，普通检索计划可省略。
     """
     if not DB_PATH.exists():
         return json.dumps(
@@ -529,7 +535,20 @@ def save_mashup_plan(
     resolved_clips: list[dict] = []
     used_uids: set[str] = set()
     used_text_keys: set[tuple[str, str]] = set()
+    verified = set(verified_uids or ())
     errors: list[str] = []
+
+    if dialogue_source is not None:
+        if verified - all_uids_needed:
+            errors.append("verified_uids 包含计划外的 UID，请仅保留实际选用且已复核的台词。")
+        try:
+            errors.extend(
+                validate_dialogue_rows(dialogue_source, expanded_ranges, row_map, verified)
+            )
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            return json.dumps(
+                {"ok": False, "saved": False, "error": str(exc)}, ensure_ascii=False
+            )
 
     for idx, span_uids, reply_to in expanded_ranges:
         span_rows = [row_map[u] for u in span_uids]
@@ -537,9 +556,6 @@ def save_mashup_plan(
         speaker = next(
             (r[2] for r in span_rows if r[2] and r[2] != "未知"), span_rows[0][2]
         )
-        start_sec = float(span_rows[0][4])
-        end_sec = float(span_rows[-1][5])
-        dur = round(end_sec - start_sec, 2)
         merged_text = " ".join(r[3].strip() for r in span_rows if r[3].strip())
         uid_label = (
             span_uids[0]
@@ -547,27 +563,51 @@ def save_mashup_plan(
             else f"{span_uids[0]}..{span_uids[-1]}"
         )
 
-        dup_uids = [u for u in span_uids if u in used_uids]
-        t_key = (m_name, _norm_text_key(merged_text))
-        if dup_uids:
+        span_text_keys: set[tuple[str, str]] = set()
+        invalid_timing = False
+        for row in span_rows:
+            uid, movie, _, text, start, end = row[:6]
+            key = line_key(movie, text)
+            if uid in used_uids or key in used_text_keys or key in span_text_keys:
+                errors.append(
+                    f"第 {idx + 1} 段重复使用了《{movie}》的台词 {uid}（「{text}」），请换新句。"
+                )
+            used_uids.add(uid)
+            if key is None:
+                errors.append(f"台词 {uid} 没有可用文本。")
+            else:
+                span_text_keys.add(key)
+
+            if not (
+                all(isinstance(t, (int, float)) and math.isfinite(t) for t in (start, end))
+                and 0 <= start < end
+            ):
+                errors.append(f"台词 {uid} 起止时间无效。")
+                invalid_timing = True
+            elif uid not in verified and needs_timing_check(text, round(end - start, 2)):
+                errors.append(f"台词 {uid} 语速异常，请核实原片切点或换句。")
+
+        merged_key = line_key(m_name, merged_text)
+        if len(span_rows) > 1 and merged_key in used_text_keys:
             errors.append(
-                f"第 {idx + 1} 句重复使用了台词 {dup_uids}（「{merged_text}」），请换新句。"
+                f"第 {idx + 1} 段合并后的台词 {uid_label} 与《{m_name}》前面的台词重复（「{merged_text}」）。"
             )
-        elif t_key in used_text_keys:
-            errors.append(
-                f"第 {idx + 1} 句在《{m_name}》中与前面台词重复（「{merged_text}」），请换不同台词。"
-            )
-        used_uids.update(span_uids)
-        used_text_keys.add(t_key)
+        if merged_key is not None:
+            span_text_keys.add(merged_key)
+        used_text_keys.update(span_text_keys)
 
         if not merged_text or merged_text[-1] in INCOMPLETE_END_PUNCT:
             errors.append(
                 f"第 {idx + 1} 句({uid_label}) 以未完结标点结尾（「{merged_text}」），请更换或用 end_line_uid 合并下一句。"
             )
-        if dur < 0.3 or dur > 8.5:
-            errors.append(
-                f"第 {idx + 1} 句({uid_label}) 时长 {dur}s 不合理（应在 0.3~8.5s 之间）。"
-            )
+        if invalid_timing:
+            continue
+        start_sec = span_rows[0][4]
+        end_sec = span_rows[-1][5]
+        dur = round(end_sec - start_sec, 2)
+        if dur <= 0 or round(end_sec, 2) <= round(start_sec, 2):
+            errors.append(f"第 {idx + 1} 段（{uid_label}）起止时间无效。")
+            continue
 
         if require_adjacent_different_movies and resolved_clips:
             prev_movie = resolved_clips[-1]["movie_name"]
@@ -600,14 +640,15 @@ def save_mashup_plan(
         sum(c["duration_sec"] + safe_pad_b + safe_pad_a for c in resolved_clips), 2
     )
 
-    if target_min_sec > 0 and expected_duration_sec < target_min_sec - 0.5:
+    all_clips_timed = len(resolved_clips) == len(expanded_ranges)
+    if all_clips_timed and target_min_sec > 0 and expected_duration_sec < target_min_sec - 0.5:
         shortfall = round(target_min_sec - expected_duration_sec, 2)
         est_more = max(1, math.ceil(shortfall / 1.7))
         errors.append(
             f"总时长不足：当前 {len(resolved_clips)} 句预计成片 {expected_duration_sec}s"
             f"（纯台词 {raw_total_sec}s），距目标下限 {target_min_sec}s 还差 {shortfall}s（建议再补约 {est_more} 句）。"
         )
-    if target_max_sec > 0 and expected_duration_sec > target_max_sec + 1.5:
+    if all_clips_timed and target_max_sec > 0 and expected_duration_sec > target_max_sec + 1.5:
         excess = round(expected_duration_sec - target_max_sec, 2)
         errors.append(
             f"总时长偏长：当前 {len(resolved_clips)} 句预计成片 {expected_duration_sec}s，"
@@ -680,6 +721,8 @@ def save_mashup_plan(
         "assembly": assembly_doc,
         "clips": resolved_clips,
     }
+    if dialogue_source is not None:
+        plan_doc["dialogue_source"] = dialogue_source
     plan_file_path.write_text(
         json.dumps(plan_doc, ensure_ascii=False, indent=2),
         encoding="utf-8",

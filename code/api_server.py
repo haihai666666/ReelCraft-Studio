@@ -57,6 +57,10 @@ SCRIPT_TOOLS = {
     "semantic_search_lines",
     "get_indexed_line_context",
     "save_mashup_plan",
+    "find_dialogue_lines",
+    "search_dialogue_replies",
+    "search_dialogue_bridges",
+    "generate_dialogue_plan",
 }
 VIDEO_TOOLS = {
     "list_bgms",
@@ -175,8 +179,13 @@ def _extract_reasoning(msg: AIMessage | AIMessageChunk) -> str:
     if isinstance(content, list):
         parts = []
         for block in content:
-            if isinstance(block, dict) and block.get("type") in ("reasoning", "thinking"):
-                val = block.get("reasoning") or block.get("thinking") or block.get("text")
+            if isinstance(block, dict) and block.get("type") in (
+                "reasoning",
+                "thinking",
+            ):
+                val = (
+                    block.get("reasoning") or block.get("thinking") or block.get("text")
+                )
                 if isinstance(val, str) and val:
                     parts.append(val)
         if parts:
@@ -196,7 +205,9 @@ class _RunTraceLogger:
         self.closed = False
 
         # 按会话 thread_id 建立独立子目录：data/logs/<thread_id>/01_153012.jsonl
-        safe_tid = re.sub(r"[^A-Za-z0-9_-]+", "_", thread_id).strip("_")[:50] or "session"
+        safe_tid = (
+            re.sub(r"[^A-Za-z0-9_-]+", "_", thread_id).strip("_")[:50] or "session"
+        )
         self.session_dir = LOGS_DIR / safe_tid
         self.session_dir.mkdir(parents=True, exist_ok=True)
 
@@ -309,9 +320,7 @@ class _RunTraceLogger:
             }
         )
         u_str = (
-            f" | tok={usage['input_tokens']}/{usage['output_tokens']}"
-            if usage
-            else ""
+            f" | tok={usage['input_tokens']}/{usage['output_tokens']}" if usage else ""
         )
         print(
             f"{self._prefix()} {actor_label} 💭 {_clip_for_console(text, 120)}{u_str}",
@@ -335,7 +344,9 @@ class _RunTraceLogger:
                 "args": args,
             }
         )
-        args_str = _clip_for_console(json.dumps(args, ensure_ascii=False, default=str), 160)
+        args_str = _clip_for_console(
+            json.dumps(args, ensure_ascii=False, default=str), 160
+        )
         print(
             f"{self._prefix()} {actor_label} 🔧 {tool_name}({args_str})",
             flush=True,
@@ -354,7 +365,9 @@ class _RunTraceLogger:
         if ok is True:
             self.tool_ok_counts[tool_name] = self.tool_ok_counts.get(tool_name, 0) + 1
         elif ok is False:
-            self.tool_fail_counts[tool_name] = self.tool_fail_counts.get(tool_name, 0) + 1
+            self.tool_fail_counts[tool_name] = (
+                self.tool_fail_counts.get(tool_name, 0) + 1
+            )
             err_msg = (
                 parsed_json.get("error")
                 if isinstance(parsed_json, dict) and parsed_json.get("error")
@@ -368,10 +381,12 @@ class _RunTraceLogger:
             "actor_label": actor_label,
             "tool_name": tool_name,
             "ok": ok,
-            "result": parsed_json
-            if isinstance(parsed_json, (dict, list))
-            and len(raw_text) <= MAX_LOG_TEXT_CHARS
-            else _clip_for_log(raw_text),
+            "result": (
+                parsed_json
+                if isinstance(parsed_json, (dict, list))
+                and len(raw_text) <= MAX_LOG_TEXT_CHARS
+                else _clip_for_log(raw_text)
+            ),
         }
         if duration_sec is not None:
             rec["duration_sec"] = duration_sec
@@ -608,7 +623,11 @@ def api_logs(limit: int = 30) -> dict[str, Any]:
         first_rec: dict[str, Any] = {}
         last_rec: dict[str, Any] = {}
         try:
-            lines = [ln for ln in p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            lines = [
+                ln
+                for ln in p.read_text(encoding="utf-8", errors="replace").splitlines()
+                if ln.strip()
+            ]
             if lines:
                 first_rec = json.loads(lines[0])
                 last_rec = json.loads(lines[-1])
@@ -623,13 +642,19 @@ def api_logs(limit: int = 30) -> dict[str, Any]:
                 "thread_id": first_rec.get("thread_id", ""),
                 "turn_index": first_rec.get("turn_index"),
                 "user_query": first_rec.get("user_query", ""),
-                "status": last_rec.get("status") if last_rec.get("event") == "run_summary" else "incomplete",
+                "status": (
+                    last_rec.get("status")
+                    if last_rec.get("event") == "run_summary"
+                    else "incomplete"
+                ),
                 "elapsed_sec": last_rec.get("elapsed_sec"),
                 "total_tool_calls": last_rec.get("total_tool_calls"),
                 "tool_call_counts": last_rec.get("tool_call_counts", {}),
                 "token_usage": last_rec.get("token_usage", {}),
                 "size_kb": round(stat.st_size / 1024, 1),
-                "modified_at": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                "modified_at": datetime.fromtimestamp(stat.st_mtime).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                ),
             }
         )
     return {"ok": True, "logs": items}
@@ -715,8 +740,16 @@ def api_chat_stream(req: ChatRequest):
                 # 兼容 LangGraph 双流 + subgraphs 的 3 元组 (ns, mode, data) 及 v2 dict 格式
                 if isinstance(raw_event, tuple) and len(raw_event) == 3:
                     ns, mode, data = raw_event
-                elif isinstance(raw_event, dict) and "type" in raw_event and "data" in raw_event:
-                    ns, mode, data = raw_event.get("ns", ()), raw_event["type"], raw_event["data"]
+                elif (
+                    isinstance(raw_event, dict)
+                    and "type" in raw_event
+                    and "data" in raw_event
+                ):
+                    ns, mode, data = (
+                        raw_event.get("ns", ()),
+                        raw_event["type"],
+                        raw_event["data"],
+                    )
                 elif isinstance(raw_event, tuple) and len(raw_event) == 2:
                     ns, mode, data = raw_event[0], "updates", raw_event[1]
                 else:
@@ -786,7 +819,9 @@ def api_chat_stream(req: ChatRequest):
                     for ctc in getattr(msg_chunk, "tool_call_chunks", None) or []:
                         cname = (ctc.get("name") or "").strip()
                         if cname:
-                            prep_key = f"{ns_key}:{ctc.get('id') or ctc.get('index')}:{cname}"
+                            prep_key = (
+                                f"{ns_key}:{ctc.get('id') or ctc.get('index')}:{cname}"
+                            )
                             if prep_key not in announced_prep_tools:
                                 announced_prep_tools.add(prep_key)
                                 yield _sse(
@@ -835,7 +870,11 @@ def api_chat_stream(req: ChatRequest):
                             # 本轮 LLM 已完整产出，清理该命名空间的 tool_preparing 去重记录
                             prefix = f"{ns_key}:"
                             announced_prep_tools.difference_update(
-                                {k for k in announced_prep_tools if k.startswith(prefix)}
+                                {
+                                    k
+                                    for k in announced_prep_tools
+                                    if k.startswith(prefix)
+                                }
                             )
                             text = _extract_text(msg.content).strip()
                             has_tools = bool(msg.tool_calls)
@@ -992,6 +1031,11 @@ def api_chat_stream(req: ChatRequest):
 
                             # 若写入了剪辑计划文件，通知前端刷新右侧计划列表
                             if (
+                                msg.name == "save_mashup_plan"
+                                and isinstance(parsed_json, dict)
+                                and parsed_json.get("ok") is True
+                                and parsed_json.get("saved") is True
+                            ) or (
                                 msg.name in ("write_file", "edit_file")
                                 and "/plans/" in tool_text
                             ):

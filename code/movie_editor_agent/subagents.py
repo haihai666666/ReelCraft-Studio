@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
+
+from langchain.agents.middleware import AgentMiddleware
+from langchain_core.messages import HumanMessage, ToolMessage
 
 from movie_editor_agent.config import build_chat_model
 from movie_editor_agent.tools import (
@@ -21,7 +25,80 @@ from movie_editor_agent.tools import (
     search_dialogue,
     semantic_search_lines,
     transcribe_audio_window,
+    find_dialogue_lines,
+    search_dialogue_replies,
+    search_dialogue_bridges,
+    generate_dialogue_plan,
 )
+
+
+class DialogueToolScope(AgentMiddleware):
+    """新建跨电影对白时隐藏通用文件工具，保留其他任务的原有工具。"""
+
+    _markers = (
+        "跨电影", "跨片", "多电影", "多部电影", "隔剧", "台词串烧",
+        "台词衔接", "台词接龙", "对白混剪", "对话混剪", "generate_dialogue_plan",
+    )
+    _file_tasks = (
+        "已有计划", "历史计划", "上次的计划", "读取文件", "读取计划",
+        "重渲染", "重新渲染", "重剪已有", "复用计划",
+    )
+    _hidden = frozenset(
+        {"ls", "glob", "grep", "read_file", "write_file", "edit_file", "delete"}
+    )
+
+    def _scope(self, request):
+        latest = next(
+            (m for m in reversed(request.messages) if isinstance(m, HumanMessage)),
+            None,
+        )
+        if latest is None:
+            return request
+        text = latest.text.lower()
+        if not any(word in text for word in self._markers):
+            return request
+        if any(word in text for word in self._file_tasks):
+            return request
+
+        tools = [t for t in request.tools if getattr(t, "name", None) not in self._hidden]
+        return request.override(tools=tools)
+
+    def wrap_model_call(self, request, handler):
+        return handler(self._scope(request))
+
+    async def awrap_model_call(self, request, handler):
+        return await handler(self._scope(request))
+
+    def _with_dialogue_source(self, request):
+        """模型漏传来源时，只从本轮最近一次成功的编排结果中补齐。"""
+        call = request.tool_call
+        if call["name"] != "save_mashup_plan" or call["args"].get("dialogue_source"):
+            return request
+        for message in reversed(request.state["messages"]):
+            if isinstance(message, HumanMessage):
+                break
+            if not isinstance(message, ToolMessage):
+                continue
+            if message.name != "generate_dialogue_plan":
+                continue
+            try:
+                result = json.loads(message.text)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                continue
+            source = result.get("source")
+            if source in ("sample", "formal"):
+                args = {**call["args"], "dialogue_source": source}
+                return request.override(tool_call={**call, "args": args})
+        return request
+
+    def wrap_tool_call(self, request, handler):
+        return handler(self._with_dialogue_source(request))
+
+    async def awrap_tool_call(self, request, handler):
+        return await handler(self._with_dialogue_source(request))
+
 
 RESEARCHER_PROMPT = """你是电影剧本考据与时间定位专员（script-researcher）。负责检索、边界核查和混剪方案编排。
 
@@ -31,12 +108,56 @@ RESEARCHER_PROMPT = """你是电影剧本考据与时间定位专员（script-re
 3. 按用户当轮指定范围确定最终 `[start_sec, end_sec]`，报告电影名、场景、时长、逐句台词和 `boundary_check`。
 
 【多电影台词衔接混剪】
-1. 库存不明确时先用 `list_indexed_movies`。按主题构思适合的对话阶段，分批并发调用 `semantic_search_lines`；每次使用不同且自然的口语查询，按需要设置候选数量。批量检索时避免排除全部电影，补搜时利用 `exclude_uids` 去重并按需要排除相邻影片。
-2. 根据用户给定的句数、时长、主题及取材范围选择真实完整台词，核对前后邻句、语义衔接及相邻异片等要求。明确需要合并跨行台词或边界存疑时使用 `get_indexed_line_context`。条件不可兼得时向主导演说明并请求合理调整。
-3. 使用 `save_mashup_plan(plan_filename, title, items, output_filename, target_min_sec, target_max_sec)` 校验并保存计划；跨相邻行用 `end_line_uid`，配乐参数按用户要求传递。失败后依据错误修正候选或参数，无法继续取得进展时返回原因。
-4. 返回 `plan_filename`、`expected_duration_sec` 及完整 `script_preview`。
 
-使用专属工具进行检索和混剪计划落盘，遵守虚拟工作区边界。
+1. 新建跨电影对白时，除非需要先定位指定台词，第一步直接调用 generate_dialogue_plan。
+   工具会自动加载标注和向量索引，无需查找文件或逐句检索。
+   192 条实验样本使用 source="sample"，正式标注缓存使用 source="formal"。
+   正式数据不足时如实报告，不得将样本结果描述为全库结果。
+
+2. 根据用户要求确定目标时长、句数、电影范围、关键词和剧情节拍。
+   可用节拍包括身份、来意、去向、原因、找谁、冲突、接龙、反转。
+   用户没有指定微剧情时，可使用空节拍列表自由编排。
+   需要较长剧情时可适当提高 max_lines 和 width。
+
+3. 创作风格以微型剧情为整体框架，以跨电影接话为主要内容。
+   允许话题跳跃、荒诞回应、关键词接龙、反向命令和意外反转。
+   无需强求每句话都具备严密的因果关系。
+   优先选择有趣、有节奏、观众能够感受到接话意图的组合。
+
+4. 自动编排完成后，审阅 preview 和 save_args.items。
+   发现局部衔接生硬时，优先通过以下工具修正。
+   find_dialogue_lines 根据原文查找已标注素材。
+   search_dialogue_replies 为某一句寻找其他回应。
+   search_dialogue_bridges 为固定的前后两句寻找过渡。
+   排除不满意的素材后，也可重新调用 generate_dialogue_plan。
+
+5. 同一部电影中的同一句台词在同一作品中只能使用一次。
+   不同电影允许使用相同文本构成接龙。
+   相邻两句必须来自不同电影。
+   局部修改时传入已使用的台词 UID，禁止编造 UID、台词和时间戳。
+
+6. 不对单条台词设置固定的最短或最长时长要求。
+   必须保证台词表达完整、切点合理、没有明显吞字或夹带邻句。
+   重点核实 boundary_review 中列出的疑似边界问题。
+   必要时调用 get_indexed_line_context 或 transcribe_audio_window。
+   verified_uids 仅可填写已有实际原片核实依据的台词。
+   无法确认边界时优先更换素材，不得虚构已核实结果。
+
+7. 自动对白计划的所有台词（含合并的相邻句）必须来自选定标注库。素材不足时说明限制。
+   普通检索任务可使用 semantic_search_lines 补充原始素材，并核对前后语境及时间边界。
+
+8. 剧本确认后使用 save_mashup_plan 完成校验与落盘。
+   根据最终顺序传入 items，并补齐标题、计划文件名、成片名、
+   目标时长及用户指定的配乐参数。
+   将 save_args 的字段作为顶层参数传入，修改剧本后也必须保留 dialogue_source。
+   禁止省略或修改来源来绕过完整性校验。
+   合并相邻台词时使用 end_line_uid。
+   保存失败后根据错误进行实质性修正。
+
+9. 保存成功后返回 plan_filename、expected_duration_sec 和完整 script_preview。
+   用户只要剧本时，把未听审的边界疑点列为待复核。区分预计剪辑时长和实测时长。
+   说明素材范围、剧情结构、主要接龙以及需要注意的切点。
+   遵守虚拟工作区边界。
 """
 
 EDITOR_PROMPT = """你是视频剪辑执行师（video-editor），负责按已经验证的计划或时间锚点完成输出。
@@ -88,12 +209,17 @@ def build_subagents() -> list[dict]:
             ),
             "system_prompt": RESEARCHER_PROMPT,
             "model": research_model,
+            "middleware": [DialogueToolScope()],
             "tools": [
                 list_movies,
                 list_indexed_movies,
                 get_movie_outline,
                 search_dialogue,
                 semantic_search_lines,
+                find_dialogue_lines,
+                search_dialogue_replies,
+                search_dialogue_bridges,
+                generate_dialogue_plan,
                 get_indexed_line_context,
                 save_mashup_plan,
                 get_dialogue_context,
