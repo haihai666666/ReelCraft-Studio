@@ -1,179 +1,151 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ReelCraft Studio · 影视剪辑智能体工作台</title>
-  <link rel="icon" type="image/png" sizes="64x64" href="favicon.png?v=2" />
-  <link rel="shortcut icon" type="image/png" href="favicon.png?v=2" />
-  <link rel="apple-touch-icon" sizes="256x256" href="logo.png?v=2" />
-  <link rel="stylesheet" href="styles.css?v=3" />
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ReelCraft Studio · 剪辑工作台</title>
+  <link rel="icon" href="favicon.png?v=2" type="image/png">
+  <script>
+    try {
+      const saved = JSON.parse(localStorage.getItem("reelcraft_appearance_v1"));
+      if (saved) {
+        document.documentElement.dataset.theme = saved.theme || "dark";
+        document.documentElement.dataset.font = saved.font || "system";
+      }
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="styles.css?v=5">
 </head>
 <body>
-  <div class="studio-shell">
-    <!-- 左侧栏：会话管理 + 本地电影库 -->
-    <aside class="sidebar-left" id="sidebarLeft">
-      <div class="brand-header">
-        <div class="brand-logo">
-          <img src="logo.png?v=2" alt="ReelCraft Studio" class="brand-logo-img" />
-        </div>
-        <div class="brand-meta">
-          <div class="brand-title">ReelCraft Studio</div>
-          <div class="brand-subtitle">DeepAgents 影视剪辑台</div>
-        </div>
+  <div class="studio" id="studio">
+    <nav class="rail" aria-label="工作区" data-i18n-label="工作区">
+      <img class="mark" src="favicon.png" alt="ReelCraft Studio">
+      <button type="button" data-action="sessions" data-icon="chat" aria-label="剪辑会话" data-i18n-label="剪辑会话" aria-expanded="true" title="剪辑会话" data-i18n-title="剪辑会话"></button>
+      <button type="button" data-action="library" data-icon="library" aria-label="本地电影库" data-i18n-label="本地电影库" title="本地电影库" data-i18n-title="本地电影库"></button>
+      <button type="button" data-action="outputs" data-icon="video" aria-label="成品库" data-i18n-label="成品库" title="成品库" data-i18n-title="成品库"></button>
+      <button type="button" data-action="plans" data-icon="plan" aria-label="剪辑计划" data-i18n-label="剪辑计划" title="剪辑计划" data-i18n-title="剪辑计划"></button>
+      <button type="button" class="rail-settings" data-action="settings" data-icon="settings" aria-haspopup="dialog" aria-label="设置" title="设置" data-i18n-label="设置" data-i18n-title="设置"></button>
+    </nav>
+    <button class="scrim" id="scrim" type="button" aria-label="关闭面板" data-i18n-label="关闭面板" hidden></button>
+    <aside class="sidebar" id="sidebar" aria-label="剪辑会话" data-i18n-label="剪辑会话">
+      <div class="sidebar-heading">
+        <strong>ReelCraft Studio</strong>
+        <button type="button" class="icon-button" data-action="sessions" data-icon="sidebar" aria-label="收起会话栏" data-i18n-label="收起会话栏" title="收起会话栏" data-i18n-title="收起会话栏"></button>
       </div>
-
-      <div class="sidebar-action">
-        <button class="btn-new-session" id="btnNewSession" type="button">
-          <span class="plus-icon">＋</span>
-          <span>新建剪辑会话</span>
-        </button>
-      </div>
-
-      <div class="sidebar-scroll">
-        <section class="sidebar-section">
-          <div class="section-header">
-            <span>剪辑会话</span>
-            <span class="badge-count" id="sessionCount">0</span>
-          </div>
-          <div class="session-list" id="sessionList"></div>
-        </section>
-
-        <section class="sidebar-section">
-          <div class="section-header">
-            <span>本地电影库</span>
-            <button class="icon-btn-xs" id="btnRefreshMovies" title="刷新电影库" type="button">↻</button>
-          </div>
-          <div class="movie-list" id="movieList">
-            <div class="empty-hint">正在连接后端媒体库...</div>
-          </div>
-        </section>
-      </div>
-
-      <div class="sidebar-footer">
-        <div class="api-status" id="apiStatus">
-          <span class="status-dot offline" id="apiStatusDot"></span>
-          <span id="apiStatusText">未连接后端</span>
-        </div>
-      </div>
+      <button type="button" class="nav-row" data-action="new" data-icon="edit"><span data-i18n="新建剪辑">新建剪辑</span></button>
+      <button type="button" class="nav-row" data-action="search" data-icon="search" aria-expanded="false" aria-controls="sessionSearch"><span data-i18n="搜索会话">搜索会话</span></button>
+      <input class="field session-search" type="search" id="sessionSearch" aria-label="搜索会话标题与消息" data-i18n-label="搜索会话标题与消息" placeholder="搜索标题或消息" data-i18n-placeholder="搜索标题或消息" hidden>
+      <div class="sidebar-label"><span data-i18n="最近会话">最近会话</span></div>
+      <div class="session-list" id="sessionList"></div>
+      <button type="button" class="connection" data-action="refresh" title="重新连接并刷新资源" data-i18n-title="重新连接并刷新资源">
+        <span id="connectionDot" class="connection-dot"></span><span id="connectionText">正在连接本地工作台</span>
+      </button>
     </aside>
-
-    <!-- 中央主工作区：聊天对话 + 实时导演组协作卡片 + 视频预览 -->
-    <main class="main-stage">
-      <header class="stage-header">
-        <div class="stage-header-left">
-          <button class="icon-btn" id="btnToggleLeft" title="切换左侧栏" type="button">☰</button>
-          <div class="active-session-info">
-            <h1 class="active-session-title" id="activeSessionTitle">新剪辑会话</h1>
-            <span class="thread-pill" id="activeThreadPill">thread: —</span>
-          </div>
-        </div>
-
-        <div class="stage-header-right">
-          <div class="role-legend" title="多智能体协作角色图例">
-            <span class="role-dot coordinator"></span><span>主导演</span>
-            <span class="role-dot researcher"></span><span>考据员</span>
-            <span class="role-dot editor"></span><span>剪辑师</span>
-          </div>
-          <button class="icon-btn" id="btnToggleRight" title="切换成品画廊与计划面板" type="button">◫</button>
-        </div>
+    <main class="stage" id="stage">
+      <header class="stage-heading">
+        <button type="button" class="icon-button show-sidebar" data-action="sessions" data-icon="sidebar" aria-label="展开会话栏" data-i18n-label="展开会话栏" title="展开会话栏" data-i18n-title="展开会话栏"></button>
+        <h1 id="threadTitle">新建剪辑</h1>
+        <button type="button" class="icon-button" id="sessionOptions" data-action="session-options" data-icon="more" aria-label="会话详情" data-i18n-label="会话详情" title="会话详情" data-i18n-title="会话详情" hidden></button>
+        <button type="button" class="icon-button heading-end" data-action="panel" data-icon="panel" aria-label="切换检视面板" data-i18n-label="切换检视面板" title="切换检视面板" data-i18n-title="切换检视面板" aria-expanded="false"></button>
       </header>
-
-      <div class="chat-viewport" id="chatViewport">
-        <div class="chat-container" id="chatContainer">
-          <!-- 空状态欢迎页 / 消息流由 app.js 渲染 -->
-        </div>
+      <div class="viewport" id="viewport" tabindex="0" aria-label="对话记录" data-i18n-label="对话记录" hidden>
+        <div class="thread" id="thread"></div>
       </div>
-
-      <footer class="composer-bar">
-        <div class="composer-inner">
-          <div class="composer-box">
-            <textarea
-              id="promptInput"
-              rows="1"
-              placeholder="输入剪辑需求，例如：帮我把《夏洛特烦恼》里王老师发火的片段剪成 0.5 秒转场混剪...（Enter 发送，Shift+Enter 换行）"
-            ></textarea>
-            <div class="composer-controls">
-              <span class="composer-hint" id="composerHint">支持多轮追问修改 · 成品自动内嵌预览</span>
-              <div class="composer-buttons">
-                <button class="btn-stop hidden" id="btnStop" type="button">■ 停止生成</button>
-                <button class="btn-send" id="btnSend" type="button" title="发送指令">
-                  <span>发送</span>
-                  <span class="send-arrow">↗</span>
-                </button>
-              </div>
+      <section class="dock" id="dock" aria-label="剪辑输入区" data-i18n-label="剪辑输入区">
+        <button type="button" id="latest" class="latest icon-button" data-action="latest" data-icon="down" aria-label="回到最新消息" data-i18n-label="回到最新消息" title="回到最新消息" data-i18n-title="回到最新消息" hidden></button>
+        <div class="inspiration" id="inspiration" role="group" aria-label="剪辑灵感" data-i18n-label="剪辑灵感">
+          <div class="inspiration-strip" id="inspirationStrip"></div>
+        </div>
+        <h2 id="welcome"><span data-i18n="今天想剪点什么？">今天想剪点什么？</span></h2>
+        <form class="composer" id="composer">
+          <div class="references" id="references" hidden></div>
+          <textarea id="prompt" rows="1" aria-label="剪辑需求" data-i18n-label="剪辑需求" placeholder="描述你想剪的画面，或输入 @ 选择影片…" data-i18n-placeholder="描述你想剪的画面，或输入 @ 选择影片…"></textarea>
+          <div class="composer-bar">
+            <button type="button" class="icon-button" id="addMovie" data-action="picker" data-icon="plus" aria-label="添加影片" data-i18n-label="添加影片" title="添加影片" data-i18n-title="添加影片" aria-expanded="false" aria-controls="picker"></button>
+            <button type="button" class="quiet-button" id="movieScope" data-action="picker" data-icon="folder" aria-expanded="false" aria-controls="picker"><span><span data-i18n="全部影片">全部影片</span></span></button>
+            <div class="mode-control">
+              <select id="mode" aria-label="交付模式" data-i18n-label="交付模式">
+                <option value="auto" data-i18n="自动">自动</option>
+                <option value="script" data-i18n="只写剧本">只写剧本</option>
+                <option value="render" data-i18n="生成成片">生成成片</option>
+              </select>
             </div>
+            <button type="submit" class="send" id="send" aria-label="发送" data-i18n-label="发送" title="发送" data-i18n-title="发送" data-icon="up"></button>
+            <button type="button" class="send" id="stop" data-action="stop" aria-label="停止任务" data-i18n-label="停止任务" title="停止任务" data-i18n-title="停止任务" data-icon="stop" hidden></button>
           </div>
-        </div>
-      </footer>
+          <div class="picker" id="picker" hidden>
+            <input type="search" class="field" id="movieSearch" placeholder="选择影片" data-i18n-placeholder="选择影片" aria-label="筛选本地影片" data-i18n-label="筛选本地影片" aria-controls="movieChoices">
+            <div class="movie-choices" id="movieChoices" role="group" aria-label="可选影片" data-i18n-label="可选影片"></div>
+          </div>
+        </form>
+        <div class="shortcuts" id="shortcuts" aria-label="剪辑示例" data-i18n-label="剪辑示例"></div>
+      </section>
     </main>
-
-    <!-- 右侧检视栏：成品画廊 + 剪辑计划 -->
-    <aside class="sidebar-right" id="sidebarRight">
-      <div class="inspector-tabs">
-        <button class="tab-btn active" data-tab="outputs" type="button">🎬 成品画廊</button>
-        <button class="tab-btn" data-tab="plans" type="button">📋 剪辑计划</button>
-        <button class="icon-btn-xs" id="btnRefreshInspector" title="刷新面板" type="button">↻</button>
+    <aside class="inspector" id="inspector" aria-label="工作区检视" data-i18n-label="工作区检视" hidden>
+      <div class="panel-heading">
+        <div class="tabs" id="panelTabs" role="tablist" aria-label="检视内容" data-i18n-label="检视内容"></div>
+        <button type="button" class="icon-button" data-action="reload-panel" data-icon="reload" aria-label="刷新当前列表" data-i18n-label="刷新当前列表" title="刷新当前列表" data-i18n-title="刷新当前列表"></button>
+        <button type="button" class="icon-button" data-action="expand-panel" data-icon="expand" aria-label="扩大检视面板" data-i18n-label="扩大检视面板" title="扩大检视面板" data-i18n-title="扩大检视面板" aria-pressed="false"></button>
+        <button type="button" class="icon-button" data-action="close-panel" data-icon="close" aria-label="关闭检视面板" data-i18n-label="关闭检视面板" title="关闭检视面板" data-i18n-title="关闭检视面板"></button>
       </div>
-
-      <!-- Tab 1: 成品画廊 -->
-      <div class="inspector-pane active" id="paneOutputs">
-        <div class="filter-bar" id="outputFilters">
-          <button class="filter-pill active" data-filter="all" type="button">全部</button>
-          <button class="filter-pill" data-filter="video" type="button">MP4 视频</button>
-          <button class="filter-pill" data-filter="gif" type="button">GIF 动图</button>
-        </div>
-        <div class="gallery-list" id="galleryList">
-          <div class="empty-hint">暂无剪辑成品</div>
-        </div>
+      <div class="panel-scroll" id="panelScroll" role="tabpanel">
+        <div id="panelPlayer" hidden></div>
+        <div id="panelContent"></div>
       </div>
-
-      <!-- Tab 2: 剪辑计划 -->
-      <div class="inspector-pane" id="panePlans">
-        <div class="plans-list" id="plansList">
-          <div class="empty-hint">暂无落盘剪辑计划</div>
-        </div>
-      </div>
+      <div class="panel-footer" id="panelFooter" hidden></div>
     </aside>
   </div>
-
-  <!-- 媒体影院预览弹窗 -->
-  <div class="modal-backdrop hidden" id="mediaModal">
-    <div class="modal-card modal-media">
-      <div class="modal-header">
-        <div class="modal-title-group">
-          <span class="modal-badge" id="mediaModalBadge">MP4</span>
-          <h2 class="modal-title" id="mediaModalTitle">预览</h2>
-        </div>
-        <div class="modal-actions">
-          <a class="btn-secondary-sm" id="mediaModalDownload" href="#" download>⬇ 一键下载</a>
-          <button class="icon-btn" id="btnCloseMediaModal" type="button" title="关闭">✕</button>
-        </div>
-      </div>
-      <div class="modal-body media-stage" id="mediaModalBody"></div>
+  <div class="notice" id="notice" role="status" hidden></div>
+  <dialog id="sessionDialog" aria-labelledby="sessionDialogTitle">
+    <div class="dialog-head"><h2 id="sessionDialogTitle"><span data-i18n="会话详情">会话详情</span></h2><form method="dialog"><button class="icon-button" aria-label="关闭" data-i18n-label="关闭" data-icon="close"></button></form></div>
+    <div id="sessionDetails"></div>
+  </dialog>
+  <dialog id="previewDialog" aria-labelledby="previewTitle">
+    <div class="dialog-head"><h2 id="previewTitle"><span data-i18n="预览">预览</span></h2><form method="dialog"><button class="icon-button" aria-label="关闭" data-i18n-label="关闭" data-icon="close"></button></form></div>
+    <div id="fullscreenPlayer"></div>
+  </dialog>
+  <dialog id="settingsDialog" aria-labelledby="settingsTitle">
+    <div class="dialog-head">
+      <h2 id="settingsTitle" data-i18n="设置">设置</h2>
+      <form method="dialog"><button class="icon-button" aria-label="关闭" data-i18n-label="关闭" data-icon="close"></button></form>
     </div>
-  </div>
-
-  <!-- 剪辑计划检视弹窗（分镜时间轴 + 原始 JSON） -->
-  <div class="modal-backdrop hidden" id="planModal">
-    <div class="modal-card modal-plan">
-      <div class="modal-header">
-        <div class="modal-title-group">
-          <span class="modal-badge plan">PLAN</span>
-          <h2 class="modal-title" id="planModalTitle">剪辑计划</h2>
+    <div class="settings-body">
+      <fieldset class="setting-theme">
+        <legend data-i18n="主题">主题</legend>
+        <div class="theme-options">
+          <label class="theme-option">
+            <input type="radio" name="theme" value="dark">
+            <span class="theme-preview preview-dark" aria-hidden="true"><i></i><i></i></span>
+            <span data-i18n="深色">深色</span>
+          </label>
+          <label class="theme-option">
+            <input type="radio" name="theme" value="light">
+            <span class="theme-preview preview-light" aria-hidden="true"><i></i><i></i></span>
+            <span data-i18n="浅色">浅色</span>
+          </label>
+          <label class="theme-option">
+            <input type="radio" name="theme" value="system">
+            <span class="theme-preview preview-system" aria-hidden="true"><i></i><i></i></span>
+            <span data-i18n="跟随系统">跟随系统</span>
+          </label>
         </div>
-        <div class="modal-actions">
-          <div class="segmented-control">
-            <button class="seg-btn active" data-plan-view="storyboard" type="button">分镜视图</button>
-            <button class="seg-btn" data-plan-view="raw" type="button">原始 JSON</button>
-          </div>
-          <button class="icon-btn" id="btnClosePlanModal" type="button" title="关闭">✕</button>
-        </div>
-      </div>
-      <div class="modal-body plan-body" id="planModalBody"></div>
+      </fieldset>
+      <label class="setting-row" for="interfaceLanguage">
+        <span data-i18n="界面语言">界面语言</span>
+        <select class="field" id="interfaceLanguage" name="language">
+          <option value="zh-CN" lang="zh-CN">简体中文</option>
+          <option value="en" lang="en">English</option>
+        </select>
+      </label>
+      <label class="setting-row" for="interfaceFont">
+        <span data-i18n="字体">字体</span>
+        <select class="field" id="interfaceFont" name="font">
+          <option value="system" data-i18n="系统无衬线">系统无衬线</option>
+          <option value="serif" data-i18n="书刊衬线">书刊衬线</option>
+        </select>
+      </label>
     </div>
-  </div>
-
-  <script type="module" src="app.js?v=3"></script>
+  </dialog>
+  <script type="module" src="app.js?v=5"></script>
 </body>
 </html>

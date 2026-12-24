@@ -1,1379 +1,1269 @@
-import { escapeHtml, renderMarkdown } from "./markdown.js";
+import { applyPreferences, changePreference, preferences, t } from "./preferences.js?v=5";
+import { inspirationPrompt, renderInspiration } from "./inspiration.js?v=5";
+import { escapeHtml as esc, renderMarkdown } from "./markdown.js";
+import { icon, initIcons } from "./icons.js?v=5";
+import {
+  button, createPlayer, download, jsonRequest, mediaDetails, mediaKey, mediaThumb,
+  observeThumbnails, outputRows, planInfo, planRows, planView,
+} from "./workspace.js?v=5";
+import { actorName, applyRunStatus, liveStatusText, reduceRun, streamChat, toolLabel } from "./run-stream.js?v=5";
 
-/**
- * 自动判断后端地址：
- * - 当通过 FastAPI (如 http://127.0.0.1:8000) 直接访问页面时，使用同源空前缀 ""
- * - 当通过 Live Server 或双击本地 HTML 打开时，默认指向 http://127.0.0.1:8000
- */
-const API_BASE =
-  window.location.protocol === "file:" || window.location.port === "5500"
-    ? "http://127.0.0.1:8000"
-    : "";
-
-const STORAGE_KEY = "reelcraft_studio_sessions_v1";
-
-const ACTOR_LABELS = {
-  coordinator: "🎬 主导演",
-  "script-researcher": "🕵️ 剧本考据员",
-  "video-editor": "✂️ 剪辑执行师",
-  subagent: "🤖 子智能体",
-};
-
-const STARTER_PROMPTS = [
-  {
-    icon: "🤣",
-    title: "马什么梅 · 6 秒动图表情包",
-    sub: "考据精准时间锚点并生成轻量高清 GIF",
-    prompt:
-      "帮我找出《夏洛特烦恼》里夏洛问大爷'马什么梅'那段经典搞笑对话，截取最精华的 6 秒做成动图表情包，保存为 web_ma_dongmei.gif。",
-  },
-  {
-    icon: "🔥",
-    title: "王老师发火名场面 · 转场混剪",
-    sub: "全片定位 + 落盘计划 + 0.5 秒叠化拼接",
-    prompt:
-      "请帮我做一条《夏洛特烦恼》的【王老师发火名场面混剪】：找出电影里王老师发火或训斥学生的 3 个精彩片段，每个 10~15 秒，先在 /plans/web_teacher_montage.json 写好剪辑计划，再分别剪出并用 0.5 秒叠化转场拼成 web_teacher_montage.mp4。",
-  },
-  {
-    icon: "🎞️",
-    title: "查电影库与单段高光精剪",
-    sub: "快速检索经典段落并剪出可直接播放的 MP4",
-    prompt:
-      "帮我把《夏洛特烦恼》里夏洛在教室里被王老师当众念情诗那段核心片段剪出来，控制在 35 秒以内，保存为 web_classroom_poem.mp4。",
-  },
+const $ = id => document.getElementById(id);
+const SESSION_KEY = "reelcraft_studio_sessions_v1";
+const ACTIVE_KEY = "reelcraft_active_session_v1";
+const PANEL_LABELS = { outputs: "成品", plans: "分镜", library: "电影库" };
+const starters = [
+  ["chat", "跨片对白", "从本地电影库剪一段一分钟左右的搞笑对话，让不同电影里的人物轮流接话。"],
+  ["cut", "剪名场面", "帮我剪出《夏洛特烦恼》里王老师发火的一个名场面，保留完整对白。"],
+  ["clip", "制作动图", "把《夏洛特烦恼》里「马什么梅」那段最精彩的 6 秒剪成 GIF。"],
+  ["plan", "只写剧本", "用本地电影台词写一段从互相质问到意外和解的跨电影对白剧本。"],
 ];
 
-// =========================================================
-// 应用状态
-// =========================================================
-const state = {
-  sessions: [],
-  activeSessionId: null,
-  movies: [],
-  outputs: [],
-  plans: [],
-  outputFilter: "all",
-  isStreaming: false,
-  abortController: null,
-  activePlanModalData: null,
-  activePlanView: "storyboard",
-};
+const englishStarters = [
+  "Cut a roughly one-minute comedy conversation from the local film library, taking each speaker's lines from a different movie.",
+  "Cut a scene from 《夏洛特烦恼》 (Goodbye Mr. Loser) where Teacher Wang loses his temper. Preserve the full lines.",
+  "Make a six-second GIF of the funniest part of the “Ma what Mei?” exchange in 《夏洛特烦恼》 (Goodbye Mr. Loser).",
+  "Write a cross-film dialogue script using the local film library. Start with a confrontation and end with an unexpected reconciliation."
+];
 
-// DOM 引用
-const dom = {
-  sidebarLeft: document.getElementById("sidebarLeft"),
-  sidebarRight: document.getElementById("sidebarRight"),
-  btnToggleLeft: document.getElementById("btnToggleLeft"),
-  btnToggleRight: document.getElementById("btnToggleRight"),
-  btnNewSession: document.getElementById("btnNewSession"),
-  btnRefreshMovies: document.getElementById("btnRefreshMovies"),
-  btnRefreshInspector: document.getElementById("btnRefreshInspector"),
-  sessionCount: document.getElementById("sessionCount"),
-  sessionList: document.getElementById("sessionList"),
-  movieList: document.getElementById("movieList"),
-  apiStatusDot: document.getElementById("apiStatusDot"),
-  apiStatusText: document.getElementById("apiStatusText"),
-  activeSessionTitle: document.getElementById("activeSessionTitle"),
-  activeThreadPill: document.getElementById("activeThreadPill"),
-  chatViewport: document.getElementById("chatViewport"),
-  chatContainer: document.getElementById("chatContainer"),
-  promptInput: document.getElementById("promptInput"),
-  btnSend: document.getElementById("btnSend"),
-  btnStop: document.getElementById("btnStop"),
-  galleryList: document.getElementById("galleryList"),
-  plansList: document.getElementById("plansList"),
-  outputFilters: document.getElementById("outputFilters"),
-  mediaModal: document.getElementById("mediaModal"),
-  mediaModalBadge: document.getElementById("mediaModalBadge"),
-  mediaModalTitle: document.getElementById("mediaModalTitle"),
-  mediaModalDownload: document.getElementById("mediaModalDownload"),
-  mediaModalBody: document.getElementById("mediaModalBody"),
-  btnCloseMediaModal: document.getElementById("btnCloseMediaModal"),
-  planModal: document.getElementById("planModal"),
-  planModalTitle: document.getElementById("planModalTitle"),
-  planModalBody: document.getElementById("planModalBody"),
-  btnClosePlanModal: document.getElementById("btnClosePlanModal"),
-};
-
-// =========================================================
-// 工具函数
-// =========================================================
-function generateThreadId() {
-  const now = new Date();
-  const stamp = `${now.getHours().toString().padStart(2, "0")}${now
-    .getMinutes()
-    .toString()
-    .padStart(2, "0")}${now.getSeconds().toString().padStart(2, "0")}`;
-  const rand = Math.random().toString(36).slice(2, 6);
-  return `studio_${stamp}_${rand}`;
+function readLocal(key, fallback) {
+  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
+  catch { return fallback; }
 }
 
-function formatSizeKb(kb) {
-  if (kb == null || Number.isNaN(Number(kb))) return "";
-  const val = Number(kb);
-  return val >= 1024 ? `${(val / 1024).toFixed(1)} MB` : `${val.toFixed(0)} KB`;
-}
-
-function formatElapsed(sec) {
-  const s = Math.max(0, Math.floor(sec));
-  const mm = String(Math.floor(s / 60)).padStart(2, "0");
-  const ss = String(s % 60).padStart(2, "0");
-  return `${mm}:${ss}`;
-}
-
-function resolveUrl(path) {
-  if (!path) return "";
-  if (path.startsWith("http://") || path.startsWith("https://")) return path;
-  return `${API_BASE}${path}`;
-}
-
-function scrollToBottom(smooth = false) {
-  dom.chatViewport.scrollTo({
-    top: dom.chatViewport.scrollHeight,
-    behavior: smooth ? "smooth" : "auto",
-  });
-}
-
-// =========================================================
-// 会话持久化管理
-// =========================================================
-function saveSessions() {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state.sessions));
-  } catch {
-    // 忽略浏览器本地存储配额异常
+const activeSaved = readLocal(ACTIVE_KEY, null);
+const storedSessions = readLocal(SESSION_KEY, []);
+const sessions = Array.isArray(storedSessions) ? storedSessions.filter(session => Array.isArray(session?.messages)) : [];
+for (const session of sessions) {
+  session.title ||= "新建剪辑";
+  session.draft ||= { text: "", movies: [], mode: "auto", reference: null };
+  for (const message of session.messages) {
+    if (message.role === "assistant") {
+      message.plans ||= [];
+      message.media ||= [];
+      message.traces ||= [];
+      if (["streaming", "cancelling"].includes(message.status)) {
+        message.status = "interrupted";
+        message.content ||= message.liveDraft || "";
+        message.liveDraft = "";
+      }
+    }
   }
 }
 
-function loadSessions() {
+const state = {
+  sessions, active: null, job: null, movies: [], outputs: [], plans: [], durations: new Map(),
+  errors: {}, pending: {}, panel: { open: false, tab: "outputs", raw: false, expanded: false },
+  libraryFilter: "", outputFilter: "", outputType: "all", sidebarOpen: true,
+  sidebarOverlay: false, following: true, atQuery: null, movieTrigger: null,
+  panelTrigger: null, playback: null, noticeTimer: null,
+};
+
+const desktop = matchMedia("(min-width: 721px)");
+const panelOverlay = matchMedia("(max-width: 1130px)");
+const compactWorkspace = matchMedia("(max-width: 1450px)");
+const scrollPositions = new Map();
+const views = new Map();
+let saveTimer;
+
+function save() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        state.sessions = parsed;
-        state.activeSessionId = parsed[0].id;
+    localStorage.setItem(SESSION_KEY, JSON.stringify(state.sessions.filter(item => item.messages.length || item.draft.text || item.draft.movies.length || item.draft.reference)));
+    localStorage.setItem(ACTIVE_KEY, JSON.stringify(state.active?.id));
+  } catch {
+    // The current session remains available in memory if storage is full.
+  }
+}
+function saveSoon() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(save, 250);
+}
+function newSession() {
+  const blank = state.sessions.find(item => !item.messages.length && !item.draft.text && !item.draft.movies.length && !item.draft.reference);
+  if (blank) return blank;
+  const id = `studio_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  const session = {
+    id, threadId: id, title: "新建剪辑",
+    createdAt: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
+    messages: [], draft: { text: "", movies: [], mode: "auto", reference: null },
+  };
+  state.sessions.unshift(session);
+  return session;
+}
+
+function toast(message) {
+  $("notice").textContent = message;
+  $("notice").hidden = false;
+  clearTimeout(state.noticeTimer);
+  state.noticeTimer = setTimeout(() => { $("notice").hidden = true; }, 4500);
+}
+
+const player = createPlayer((item, duration) => {
+  state.durations.set(mediaKey(item), duration);
+  if (state.playback?.item.filename === item.filename && state.panel.open) {
+    const details = $("panelMediaDetails");
+    if (details) details.textContent = mediaDetails(item, duration);
+  }
+});
+
+function selectSession(session) {
+  if (!session) return;
+  if (state.active) scrollPositions.set(state.active.id, $("viewport").scrollTop);
+  if (state.active !== session && state.playback?.surface === "inline") {
+    player.pause();
+    state.playback = null;
+  }
+  state.active = session;
+  closePicker(false);
+  state.sidebarOverlay = false;
+  state.panel.plan = session.selectedPlan || null;
+  state.panel.raw = false;
+  if (state.panel.open && state.panel.tab !== "library") closePanel(false);
+  $("prompt").value = session.draft.text;
+  $("mode").value = session.draft.mode || "auto";
+  renderSessionList();
+  renderThread();
+  renderComposer();
+  syncLayout();
+  if (scrollPositions.has(session.id)) $("viewport").scrollTop = scrollPositions.get(session.id);
+  else goLatest();
+  syncFollowing();
+  saveSoon();
+}
+
+function renderSessionList() {
+  const query = $("sessionSearch").value.trim().toLocaleLowerCase();
+  const items = state.sessions.filter(item => item.messages.length && (!query ||
+    [item.title, ...item.messages.map(message => message.content)].some(text => String(text || "").toLocaleLowerCase().includes(query))));
+  $("sessionList").innerHTML = items.length ? items.map(item => {
+    const current = item === state.active;
+    return `<div class="session-row ${current ? "is-current" : ""}">
+      <button class="session-title" type="button" data-action="select-session" data-value="${esc(item.id)}"
+        title="${esc(item.title)}" ${current ? 'aria-current="true"' : ""}>
+        <span>${esc(item.title)}</span>${state.job?.session === item ? `<span class="spin" aria-label="${t("任务处理中")}">${icon("spinner", 14)}</span>` : `<small>${esc(item.createdAt || "")}</small>`}
+      </button></div>`;
+  }).join("") : `<p class="empty">${query ? t("没有匹配的会话。") : t("发送首条需求后，会话会出现在这里。")}</p>`;
+  $("threadTitle").textContent = state.active.messages.length ? state.active.title : t("新建剪辑");
+  $("sessionOptions").hidden = !state.active.messages.length;
+  document.querySelector('[data-action="new"]').classList.toggle("is-current", !state.active.messages.length);
+}
+
+function syncLayout() {
+  const { panel } = state;
+  $("studio").classList.toggle("sidebar-closed", !state.sidebarOpen);
+  $("studio").classList.toggle("sidebar-overlay", state.sidebarOverlay);
+  $("studio").classList.toggle("panel-open", panel.open);
+  $("studio").classList.toggle("panel-expanded", panel.open && panel.expanded);
+  $("inspector").hidden = !panel.open;
+  const panelModal = panel.open && panelOverlay.matches && !panel.expanded;
+  const sidebarModal = state.sidebarOverlay && compactWorkspace.matches;
+  $("scrim").hidden = !panelModal && !sidebarModal;
+  $("stage").inert = panelModal || sidebarModal;
+  $("sidebar").inert = panelModal && !sidebarModal;
+  $("inspector").inert = sidebarModal;
+  const currentlyVisible = sidebarModal || (desktop.matches && state.sidebarOpen && !(panel.open && compactWorkspace.matches));
+  for (const el of document.querySelectorAll('[data-action="sessions"]')) {
+    el.setAttribute("aria-expanded", String(currentlyVisible));
+  }
+  document.querySelector('[data-action="panel"]').setAttribute("aria-expanded", String(panel.open));
+  const expand = document.querySelector('[data-action="expand-panel"]');
+  const expandLabel = t(panel.expanded ? "还原检视面板宽度" : "扩大检视面板");
+  expand.setAttribute("aria-pressed", String(panel.expanded));
+  expand.setAttribute("aria-label", expandLabel);
+  expand.title = expandLabel;
+  for (const el of $("studio").querySelectorAll(".rail button")) {
+    const selected = panel.open ? el.dataset.action === panel.tab : el.dataset.action === "sessions";
+    if (selected) el.setAttribute("aria-current", "page");
+    else el.removeAttribute("aria-current");
+  }
+}
+
+function toggleSidebar() {
+  if (!desktop.matches || (state.panel.open && compactWorkspace.matches)) {
+    state.sidebarOverlay = !state.sidebarOverlay;
+    syncLayout();
+    if (state.sidebarOverlay) document.querySelector('[data-action="new"]').focus();
+  } else {
+    state.sidebarOpen = !state.sidebarOpen;
+    syncLayout();
+  }
+}
+
+function openPanel(tab, trigger = null) {
+  if (!state.panel.open || trigger?.closest(".rail")) state.panelTrigger = trigger;
+  if (state.panel.tab !== tab) {
+    player.pause();
+    $("panelScroll").scrollTop = 0;
+  }
+  state.sidebarOverlay = false;
+  state.panel.tab = tab;
+  state.panel.open = true;
+  closePicker(false);
+  syncLayout();
+  renderPanel();
+  if (panelOverlay.matches && (!$("inspector").contains(document.activeElement))) {
+    $("panelTabs").querySelector('[aria-selected="true"]')?.focus();
+  }
+}
+
+function closePanel(restoreFocus = true) {
+  if (state.playback?.surface === "panel") player.pause();
+  state.panel.expanded = false;
+  state.panel.open = false;
+  syncLayout();
+  if (restoreFocus) {
+    const trigger = state.panelTrigger;
+    if (trigger?.isConnected && !trigger.closest("[hidden]") && trigger.getClientRects().length) trigger.focus();
+    else document.querySelector('[data-action="panel"]').focus();
+  }
+  state.panelTrigger = null;
+}
+
+function renderPanel({ retainPlayback = false } = {}) {
+  const tab = state.panel.tab;
+  const tablist = $("panelTabs");
+  if (tablist.dataset.current !== tab) {
+    const hadFocus = tablist.contains(document.activeElement);
+    tablist.dataset.current = tab;
+    tablist.innerHTML = Object.entries(PANEL_LABELS).map(([key, label]) => `<button type="button" class="tab" id="tab-${key}" role="tab" data-action="panel-tab" data-value="${key}" aria-controls="panelScroll" aria-selected="${tab === key}" tabindex="${tab === key ? 0 : -1}">${t(label)}</button>`).join("");
+    $("panelScroll").setAttribute("aria-labelledby", "tab-" + tab);
+    if (hadFocus) $("tab-" + tab).focus();
+  }
+  const media = state.panel.media;
+  const hasPlayer = tab === "outputs" && media;
+  $("panelPlayer").hidden = !hasPlayer;
+  $("panelFooter").hidden = true;
+  if (hasPlayer && state.panel.open && !retainPlayback && !($("previewDialog").open && state.playback?.surface === "fullscreen")) {
+    placePanelPlayer(false);
+  }
+  if (tab === "plans") renderPlansPanel();
+  if (tab === "outputs") renderOutputsPanel();
+  if (tab === "library") renderLibraryPanel();
+  observeThumbnails($("panelContent"));
+}
+
+function placePanelPlayer(autoplay) {
+  if (!state.panel.media) return;
+  state.playback = { surface: "panel", item: state.panel.media };
+  player.show(state.panel.media, $("panelPlayer"), autoplay);
+}
+
+function renderPlansPanel() {
+  const content = $("panelContent");
+  const previousPlan = content.dataset.plan;
+  const plan = state.plans.find(item => item.filename === state.panel.plan);
+  if (!plan) {
+    content.dataset.plan = "";
+    const message = state.errors.plans || (state.pending.plans && !state.plans.length ? t("正在读取剪辑计划…") :
+      state.panel.plan ? t("该计划尚未出现在列表中，可以刷新后再试。") : "");
+    content.innerHTML = `<div class="panel-list-heading">${t("已保存的剪辑计划")}</div>${message ? `<p class="empty">${esc(message)}</p>` : ""}${planRows(state.plans)}`;
+    return;
+  }
+  const openClips = previousPlan === plan.filename && !state.panel.raw
+    ? [...content.querySelectorAll(".clip-row")].map(row => row.open) : [];
+  content.dataset.plan = plan.filename;
+  content.innerHTML = button("all-plans", t("全部计划"), "back", "", "quiet-button") + planView(plan, state.panel.raw);
+  content.querySelectorAll(".clip-row").forEach((row, index) => { row.open = Boolean(openClips[index]); });
+  $("panelFooter").hidden = false;
+  const isJSON = plan.content && typeof plan.content === "object";
+  const output = planInfo(plan).output;
+  const knownOutput = output && state.outputs.some(item => item.filename === output);
+  $("panelFooter").innerHTML =
+    `${isJSON ? button("raw-plan", state.panel.raw ? t("分镜视图") : t("原始 JSON"), "plan", "", "quiet-button") : ""}
+    <div class="actions">${knownOutput ? button("open-output", t("查看成片"), "video", output) : ""}
+    ${button("quote-plan", t("引用到对话"), "chat")}${button("render-plan", t("按此计划出片"), "play", "", "action-button primary")}</div>`;
+}
+
+function outputTitle(item) {
+  const plan = state.plans.find(entry => entry.filename === item.plan_filename) ||
+    state.plans.find(entry => planInfo(entry).output === item.filename);
+  return plan ? planInfo(plan).title || item.filename : item.filename;
+}
+
+function renderOutputsPanel() {
+  const media = state.panel.media;
+  $("panelContent").dataset.plan = "";
+  $("panelContent").innerHTML = `${media ? `<div class="panel-title"><div><h2>${esc(outputTitle(media))}</h2>
+    <p class="small">${esc(media.filename)}</p></div><div class="actions">
+    ${download(media)}${button("fullscreen", t("放大"), "expand", "", "icon-button icon-only")}</div></div>
+    <p class="panel-meta" id="panelMediaDetails">${esc(mediaDetails(media, state.durations.get(mediaKey(media)) ?? media.duration_sec))}</p>` : ""}
+    <div class="panel-list-heading">${t("本地成品库")}</div>
+    <div class="panel-filters">
+      <input class="field" id="outputSearch" type="search" aria-label="${t("搜索成品")}" placeholder="${t("搜索成品")}" value="${esc(state.outputFilter)}">
+      <select class="field" id="outputType" aria-label="${t("成品类型")}">
+        <option value="all">${t("全部")}</option><option value="video">${t("视频")}</option><option value="gif">GIF</option>
+      </select>
+    </div><div id="outputRows"></div>`;
+  $("outputType").value = state.outputType;
+  updateOutputRows();
+}
+
+function updateOutputRows() {
+  const node = $("outputRows");
+  if (!node) return;
+  const query = state.outputFilter.trim().toLocaleLowerCase();
+  const matching = state.outputs.filter(item => (state.outputType === "all" || item.media_type === state.outputType) &&
+    (item.filename + " " + outputTitle(item)).toLocaleLowerCase().includes(query));
+  const status = state.errors.outputs || (state.pending.outputs && !state.outputs.length ? t("正在读取成品…") : "");
+  node.innerHTML = (status ? `<p class="empty">${esc(status)}</p>` : "") +
+    outputRows(matching, state.panel.media?.filename, outputTitle, state.durations);
+  observeThumbnails(node);
+}
+
+function renderLibraryPanel() {
+  $("panelContent").dataset.plan = "";
+  $("panelContent").innerHTML = `<div class="panel-filters"><input class="field" type="search" id="librarySearch"
+    aria-label="${t("搜索本地电影")}" placeholder="${t("搜索本地电影")}" value="${esc(state.libraryFilter)}"></div><div id="libraryRows"></div>`;
+  updateLibraryRows();
+}
+
+function updateLibraryRows() {
+  const node = $("libraryRows");
+  if (!node) return;
+  const query = state.libraryFilter.trim().toLocaleLowerCase();
+  const matching = state.movies.filter(movie => movie.movie_name.toLocaleLowerCase().includes(query));
+  node.innerHTML = matching.map(movie => `<div class="asset-row">
+    <button type="button" class="resource-main" data-action="cite-movie" data-value="${esc(movie.movie_name)}" ${movie.has_video ? "" : "disabled"}>
+      <span class="file-icon">${icon("video", 20)}</span><span class="file-label">${esc(movie.movie_name)}
+      <span class="small">${movie.has_video ? t("视频就绪") : t("缺少视频")}　·　${movie.has_transcript ? esc(t("{0} 条台词", movie.dialogue_count)) : t("无台词文件")}</span></span>
+    </button></div>`).join("") || `<p class="empty">${esc(state.errors.movies || (state.pending.movies ? t("正在读取片库…") : t("没有匹配的影片。")))}</p>`;
+}
+
+async function refresh(kind) {
+  if (state.pending[kind]) {
+    state.pending[kind].again = true;
+    return state.pending[kind].task;
+  }
+  const pending = { again: false };
+  state.pending[kind] = pending;
+  pending.task = (async () => {
+    do {
+      pending.again = false;
+      try {
+        const payload = await jsonRequest("/api/" + kind);
+        state[kind] = Array.isArray(payload[kind]) ? payload[kind] : [];
+        delete state.errors[kind];
+      } catch (error) {
+        state.errors[kind] = error.message;
+      }
+    } while (pending.again);
+    delete state.pending[kind];
+    if (kind === "outputs" && state.panel.open && state.panel.tab === "outputs") updateOutputRows();
+    if (kind === "plans") {
+      if (state.panel.open && state.panel.tab === "plans") renderPlansPanel();
+      if (state.panel.open && state.panel.tab === "outputs") updateOutputRows();
+      for (const view of views.values()) updateDeliveries(view);
+    }
+    if (kind === "movies") {
+      updateLibraryRows();
+      if (!$("picker").hidden) renderMovieChoices();
+    }
+  })();
+  return pending.task;
+}
+
+function connectionLabel(label) {
+  $("connectionText").dataset.statusLabel = label;
+  $("connectionText").textContent = t(label);
+}
+
+async function connect() {
+  try {
+    await jsonRequest("/api/health");
+    $("connectionDot").className = "connection-dot online";
+    connectionLabel("已连接本地工作台");
+    await Promise.all([refresh("movies"), refresh("plans"), refresh("outputs")]);
+  } catch {
+    $("connectionDot").className = "connection-dot offline";
+    connectionLabel("本地服务未连接 · 点击重试");
+  }
+}
+
+function renderComposer() {
+  const { draft, messages } = state.active;
+  const blank = messages.length === 0;
+  $("studio").classList.toggle("is-empty", blank);
+  $("viewport").hidden = blank;
+  $("inspiration").hidden = $("welcome").hidden = $("shortcuts").hidden = !blank;
+  $("prompt").placeholder = blank ? t("描述你想剪的画面，或输入 @ 选择影片…") : t("继续提出修改意见…");
+  $("movieScope").querySelector("span").textContent = draft.movies.length ? t("已选 {0} 部", draft.movies.length) : t("全部影片");
+  $("references").hidden = !draft.movies.length && !draft.reference;
+  $("references").innerHTML = [
+    ...draft.movies.map(name => chip(name, "remove-movie", name)),
+    ...(draft.reference ? [chip(draft.reference.label, "clear-reference")] : []),
+  ].join("");
+  const ownRun = state.job?.session === state.active;
+  $("stop").hidden = !ownRun;
+  $("send").hidden = ownRun;
+  $("send").disabled = Boolean(state.job) || (!$("prompt").value.trim() && !draft.reference);
+  if (ownRun) {
+    $("stop").disabled = state.job.stopRequested;
+    $("stop").title = state.job.stopRequested ? t("正在取消任务") : t("停止任务");
+    $("stop").setAttribute("aria-label", $("stop").title);
+  }
+  resizePrompt();
+}
+
+function chip(text, action, value = "") {
+  return `<span class="chip"><span>${esc(text)}</span><button type="button" data-action="${action}" data-value="${esc(value)}" aria-label="${esc(t("移除 {0}", text))}">${icon("close", 12)}</button></span>`;
+}
+
+function resizePrompt() {
+  $("prompt").style.height = "auto";
+  const maxHeight = parseFloat(getComputedStyle($("prompt")).maxHeight) || 175;
+  $("prompt").style.height = Math.min(maxHeight, $("prompt").scrollHeight) + "px";
+}
+
+function setDraft(text) {
+  $("prompt").value = text;
+  state.active.draft.text = text;
+  renderComposer();
+  saveSoon();
+}
+
+function openPicker(trigger, query = "") {
+  state.movieTrigger = trigger;
+  $("picker").hidden = false;
+  $("movieSearch").value = query;
+  for (const id of ["addMovie", "movieScope"]) $(id).setAttribute("aria-expanded", "true");
+  renderMovieChoices();
+  if (trigger !== $("prompt")) $("movieSearch").focus();
+  if (!state.movies.length) void refresh("movies");
+}
+
+function closePicker(restoreFocus = false) {
+  if ($("picker").hidden) return;
+  $("picker").hidden = true;
+  for (const id of ["addMovie", "movieScope"]) $(id).setAttribute("aria-expanded", "false");
+  state.atQuery = null;
+  if (restoreFocus) state.movieTrigger?.focus();
+  state.movieTrigger = null;
+}
+
+function renderMovieChoices() {
+  const query = $("movieSearch").value.trim().toLocaleLowerCase();
+  const matching = state.movies.filter(movie => movie.movie_name.toLocaleLowerCase().includes(query));
+  $("movieChoices").innerHTML = matching.map(movie =>
+    `<button type="button" class="movie-option" data-action="movie-choice" data-value="${esc(movie.movie_name)}"
+      aria-pressed="${state.active.draft.movies.includes(movie.movie_name)}" ${movie.has_video ? "" : "disabled"}>
+      ${icon("video")}<span>${esc(movie.movie_name)}</span><small>${movie.has_video ?
+        (state.active.draft.movies.includes(movie.movie_name) ? icon("check", 14) : "") : t("缺少视频")}</small></button>`).join("") ||
+    `<p class="empty">${esc(state.errors.movies || (state.pending.movies ? t("正在读取片库…") : t("没有匹配的影片。")))}</p>`;
+}
+
+function toggleMovie(name, fromPicker = false) {
+  const draft = state.active.draft;
+  if (draft.movies.includes(name)) draft.movies = draft.movies.filter(movie => movie !== name);
+  else draft.movies.push(name);
+  if (fromPicker && state.atQuery) {
+    const { start, end } = state.atQuery;
+    setDraft($("prompt").value.slice(0, start) + $("prompt").value.slice(end));
+    closePicker(true);
+    $("prompt").setSelectionRange(start, start);
+  } else if (!$("picker").hidden) {
+    renderMovieChoices();
+    if (fromPicker) [...$("movieChoices").querySelectorAll("button")].find(el => el.dataset.value === name)?.focus();
+  }
+  saveSoon();
+  renderComposer();
+}
+
+function usePlan(mode, clipIndex) {
+  const item = state.plans.find(plan => plan.filename === state.panel.plan);
+  if (!item) return;
+  const clip = planInfo(item).clips?.[clipIndex];
+  const order = clip ? clip.index ?? clip.seq ?? clipIndex + 1 : null;
+  const text = clip ? clip.quote || clip.line || clip.text || "" : "";
+  const reference = {
+    label: `${item.filename}${order ? " · " + t("分镜 {0}", order) : ""}`,
+    filename: item.filename,
+    order,
+    excerpt: text,
+  };
+  state.active.draft.reference = reference;
+  if (mode) {
+    state.active.draft.mode = mode;
+    $("mode").value = mode;
+    if (!$("prompt").value.trim()) setDraft(t("请按这份计划生成成片。"));
+  }
+  if (panelOverlay.matches || state.panel.expanded) closePanel(false);
+  renderComposer();
+  $("prompt").focus();
+  saveSoon();
+}
+
+function elapsed(seconds) {
+  const total = Math.max(0, Math.floor(seconds || 0));
+  return total < 60 ? t("{0} 秒", total) : t("{0} 分 {1} 秒", Math.floor(total / 60), total % 60);
+}
+
+function goLatest() {
+  state.following = true;
+  $("viewport").scrollTop = $("viewport").scrollHeight;
+  $("latest").hidden = true;
+}
+
+function syncFollowing() {
+  const viewport = $("viewport");
+  state.following = viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 24;
+  $("latest").hidden = viewport.hidden || state.following;
+}
+
+function renderThread() {
+  views.clear();
+  $("thread").replaceChildren();
+  for (const message of state.active.messages) appendMessage(message);
+}
+
+function updateUserContext(article, message) {
+  const node = article.querySelector(".user-context");
+  const reference = message.reference;
+  const label = Array.isArray(message.movies)
+    ? [
+      message.movies.join("、"),
+      reference && [reference.filename, reference.order && t("分镜 {0}", reference.order)].filter(Boolean).join(" · "),
+      message.mode === "script" ? t("只写剧本") : message.mode === "render" ? t("生成成片") : "",
+    ].filter(Boolean).join(" · ")
+    : message.contextLabel || "";
+  node.textContent = label;
+  node.hidden = !label;
+}
+
+function appendMessage(message) {
+  const article = document.createElement("article");
+  article.className = "turn " + (message.role === "user" ? "user" : "assistant");
+  if (message.role === "user") {
+    const display = message.displayContent ?? message.content;
+    article.innerHTML = `<div class="user-message"><span>${esc(display)}</span><span class="small user-context"></span></div>`;
+    updateUserContext(article, message);
+  } else {
+    article.innerHTML = `<section class="activity" aria-label="${t("执行过程")}">
+      <div class="activity-head"><button type="button" data-action="activity" aria-expanded="false" aria-controls="events-${esc(message.id)}">
+        <span></span>${icon("next", 14)}</button><span class="activity-line"></span></div>
+      <div class="current-step"></div>
+      <div class="events" id="events-${esc(message.id)}" hidden></div>
+      </section><div class="run-feedback" hidden></div><div class="reply" hidden></div><div class="deliveries" hidden></div>
+      <div class="reply-actions"></div>`;
+    const view = { message, article, content: null, steps: "", media: "", footer: "", feedback: "" };
+    views.set(message.id, view);
+    updateTurn(view);
+  }
+  $("thread").append(article);
+  observeThumbnails(article);
+}
+
+function eventHTML(step, index) {
+  const failure = step.kind === "error" || step.status === "fail";
+  const running = step.status === "running";
+  const iconName = running ? "spinner" : failure ? "alert" :
+    step.status === "unconfirmed" ? "stop" : step.kind === "tool_call" ? "check" : "chat";
+  const title = step.kind === "tool_call" || step.kind === "tool_result" ? toolLabel(step.tool_name, step.args) :
+    step.kind === "actor_text" ? t("协作说明") : step.kind === "error" ? t("执行异常") : step.text || t("接收任务");
+  const line = `<span class="event-line"><span class="${running ? "spin" : ""}">${icon(iconName, 14)}</span>
+    <span class="role">${esc(actorName(step.actor))}</span><span>${esc(title)}</span>
+    ${step.duration_sec != null ? `<span class="when">${esc(t("{0} 秒", step.duration_sec))}</span>` : ""}
+    ${failure ? `<span class="when">${t("失败")}</span>` : step.status === "unconfirmed" ? `<span class="when">${t("未确认完成")}</span>` : ""}</span>`;
+  const args = step.args && (typeof step.args === "string" ? step.args : JSON.stringify(step.args, null, 2));
+  const details = [step.tool_name, args, step.result_preview || step.preview, step.kind === "actor_text" || failure ? step.text : ""].filter(Boolean);
+  return details.length ? `<details class="event ${failure ? "error" : ""}" data-step="${index}">
+    <summary>${line}</summary><div class="data"><pre>${esc(details.join("\n\n"))}</pre></div></details>` :
+    `<div class="event">${line}</div>`;
+}
+
+function updateTurn(view) {
+  const { message, article } = view;
+  const activity = article.querySelector(".activity");
+  const activityButton = activity.querySelector("button");
+  const running = message.status === "streaming";
+  const cancelling = message.status === "cancelling";
+  const summary = cancelling ? t("正在取消") : running ? t("已用时") :
+    message.status === "cancelled" ? t("已取消 · 用时") :
+    message.status === "error" ? t("执行结束 · 用时") : message.status === "interrupted" ? t("连接中断 · 用时") : t("用时");
+  activityButton.querySelector("span").textContent = summary + " " + elapsed(message.elapsedSec);
+  activityButton.setAttribute("aria-expanded", String(Boolean(message.traceOpen)));
+  const events = activity.querySelector(".events");
+  events.hidden = !message.traceOpen;
+  if (message.traceOpen) {
+    const steps = message.traces.map(eventHTML).join("");
+    if (view.steps !== steps) {
+      const opened = new Set([...events.querySelectorAll("details[open]")].map(el => el.dataset.step));
+      const focusedStep = events.contains(document.activeElement) && document.activeElement.closest("[data-step]")?.dataset.step;
+      events.innerHTML = steps || `<p class="empty">${t("还没有执行记录。")}</p>`;
+      for (const detail of events.querySelectorAll("details")) {
+        detail.open = opened.has(detail.dataset.step);
+        if (detail.dataset.step === focusedStep) detail.querySelector("summary")?.focus({ preventScroll: true });
+      }
+      view.steps = steps;
+    }
+  }
+  const current = activity.querySelector(".current-step");
+  const live = cancelling ? t(message.cancelLabel || "正在终止媒体进程并清理本轮任务") : liveStatusText(message.liveStatus);
+  current.hidden = !running && !cancelling;
+  if (!current.hidden && current.dataset.text !== live) {
+    current.dataset.text = live;
+    current.innerHTML = `<span class="spin">${icon("spinner", 14)}</span><span>${esc(live)}</span>`;
+  }
+  activity.setAttribute("aria-label", t("执行过程"));
+  const reply = article.querySelector(".reply");
+  const text = message.content || (running ? message.liveDraft : "") || "";
+  if (view.content !== text) {
+    reply.innerHTML = renderMarkdown(text);
+    reply.hidden = !text;
+    view.content = text;
+  }
+  const feedback = article.querySelector(".run-feedback");
+  const feedbackText = {
+    cancelled: t("已取消本轮任务。已完成的文件仍可查看。"),
+    error: t(message.error || "本轮执行失败。"),
+    interrupted: t(message.error || "连接已中断，任务退出状态暂未确认。"),
+  }[message.status] || t(message.cancelError || "");
+  if (view.feedback !== feedbackText) {
+    feedback.hidden = !feedbackText;
+    feedback.classList.toggle("error", message.status === "error" || Boolean(message.cancelError));
+    feedback.innerHTML = feedbackText ? `${icon("alert", 15)}<span>${esc(feedbackText)}</span>
+      ${["error", "interrupted", "cancelled"].includes(message.status) ? button("restore-prompt", t("带回草稿"), "edit") : ""}` : "";
+    view.feedback = feedbackText;
+  }
+  const footer = (message.content ? button("copy-reply", t("复制回复"), "copy", "", "icon-button icon-only") : "") +
+    (message.logFile ? button("copy-log", t("复制日志路径"), "plan", "", "icon-button icon-only") : "");
+  if (view.footer !== footer) {
+    article.querySelector(".reply-actions").innerHTML = footer;
+    view.footer = footer;
+  }
+  updateDeliveries(view);
+}
+
+function resourceMediaHTML(item) {
+  return `<div class="resource-card" data-file="${esc(item.filename)}">
+    <button type="button" class="resource-main" data-action="play-inline" data-value="${esc(item.filename)}" title="${t("在会话中预览")}">
+      ${mediaThumb(item)}<span class="file-label"><span>${esc(outputTitle(item))}</span>
+        <span class="small">${esc(mediaDetails(item))}</span></span>
+    </button><div class="actions">${button("media-panel", t("侧栏预览"), "panel", item.filename)}${download(item)}</div>
+    <div class="preview-slot" hidden></div>
+  </div>`;
+}
+
+function updateDeliveries(view) {
+  const { message, article } = view;
+  const node = article.querySelector(".deliveries");
+  const final = message.media.some(item => item.tool_name === "concat_video_clips" || item.tool_name === "render_mashup_clips");
+  const intermediates = final ? message.media.filter(item => item.tool_name === "cut_video_clip") : [];
+  const finalMedia = final ? message.media.filter(item => item.tool_name !== "cut_video_clip") : message.media;
+  const planCards = message.plans.map(filename => {
+    const entry = state.plans.find(plan => plan.filename === filename);
+    const plan = planInfo(entry);
+    return `<div class="resource-card"><button type="button" class="resource-main" data-action="open-plan" data-value="${esc(filename)}">
+      <span class="file-icon">${icon("plan", 20)}</span>
+      <span class="file-label">${esc(plan.title || entry?.title || filename)}<span class="small">${esc([
+        t("剪辑计划"), plan.films ? t("{0} 部影片", plan.films) : "", plan.clips?.length ? t("{0} 段", plan.clips.length) : "",
+      ].filter(Boolean).join(" · "))}</span></span>
+    </button>${button("open-plan", t("查看分镜"), "next", filename, "action-button")}</div>`;
+  }).join("");
+  const html = planCards + finalMedia.map(resourceMediaHTML).join("") +
+    (intermediates.length ? `<details class="intermediates"><summary>${t("{0} 个中间片段", intermediates.length)}</summary>${intermediates.map(resourceMediaHTML).join("")}</details>` : "");
+  if (html === view.media) return;
+  const inline = state.playback?.surface === "inline" && state.playback.message === message;
+  const wasPlaying = inline && player.playing;
+  if (inline) player.pause();
+  const intermediateOpen = node.querySelector(".intermediates")?.open;
+  node.innerHTML = html;
+  node.hidden = !html;
+  view.media = html;
+  if (intermediateOpen && node.querySelector(".intermediates")) node.querySelector(".intermediates").open = true;
+  observeThumbnails(node);
+  if (inline) showInline(message, state.playback.item, wasPlaying);
+}
+
+function showInline(message, item, autoplay) {
+  const view = views.get(message.id);
+  if (!view) return;
+  const card = [...view.article.querySelectorAll(".resource-card[data-file]")].find(el => el.dataset.file === item.filename);
+  if (!card) return;
+  card.closest("details")?.setAttribute("open", "");
+  const target = card.querySelector(".preview-slot");
+  target.hidden = false;
+  $("thread").querySelectorAll(".preview-slot").forEach(slot => { if (slot !== target) slot.hidden = true; });
+  state.playback = { surface: "inline", item, message };
+  player.show(item, target, autoplay);
+}
+
+function mediaFrom(action, message, filename) {
+  const fromMessage = message?.media.find(item => item.filename === filename);
+  const fromLibrary = state.outputs.find(item => item.filename === filename);
+  if (action === "open-output") return fromLibrary || fromMessage;
+  return fromMessage || fromLibrary;
+}
+
+function showSelectedMedia(item, trigger) {
+  const resume = state.playback?.item.filename === item.filename && player.playing;
+  $("thread").querySelectorAll(".preview-slot").forEach(slot => { slot.hidden = true; });
+  state.panel.media = item;
+  state.panel.plan = item.plan_filename ||
+    state.plans.find(plan => planInfo(plan).output === item.filename)?.filename || null;
+  state.panel.raw = false;
+  openPanel("outputs", trigger);
+  if (resume) {
+    // Opening the panel may already have mounted the same player.
+    $("panelPlayer").querySelector("video")?.play().catch(() => {});
+  }
+}
+
+function recoverDraft(message) {
+  const index = state.active.messages.indexOf(message);
+  const user = state.active.messages.slice(0, index).findLast(item => item.role === "user");
+  if (!user) return;
+  const text = user.displayContent ?? user.content;
+  const existing = $("prompt").value;
+  if (!existing.trim()) {
+    state.active.draft.movies = user.movies || [];
+    state.active.draft.mode = user.mode || "auto";
+    state.active.draft.reference = user.reference || null;
+    $("mode").value = state.active.draft.mode;
+  }
+  setDraft(existing.trim() ? existing + "\n\n" + text : text);
+  $("prompt").focus();
+}
+
+function composeRequest(draft) {
+  const lines = [draft.text.trim()];
+  if (draft.movies.length) lines.push(`仅使用所选影片：${draft.movies.map(movie => `《${movie}》`).join("、")}。`);
+  if (draft.reference) {
+    const { filename, order, excerpt } = draft.reference;
+    lines.push(`以已有计划 /plans/${filename} 为依据。`);
+    if (order != null) lines.push(`涉及分镜第 ${order} 段${excerpt ? `「${excerpt}」` : ""}。`);
+  }
+  if (draft.mode === "script") lines.push("本轮只编排、保存并交付剧本，不渲染或导出媒体。");
+  else if (draft.mode === "render") lines.push("本轮需要交付实际成片。");
+  return lines.filter(Boolean).join("\n\n");
+}
+
+function runPath(job) {
+  return "/api/chat/runs/" + encodeURIComponent(job.message.runId);
+}
+
+function paintJob(job) {
+  if (state.active !== job.session) return;
+  const view = views.get(job.message.id);
+  if (view) updateTurn(view);
+  if (state.following) goLatest();
+}
+
+function scheduleJobPaint(job) {
+  if (job.frame != null) return;
+  job.frame = requestAnimationFrame(() => {
+    job.frame = null;
+    paintJob(job);
+  });
+}
+
+async function cancelJob(job) {
+  if (job.sendingCancel || !job.message.runId || job.ended) return;
+  job.sendingCancel = true;
+  try {
+    const result = await jsonRequest(runPath(job) + "/cancel", { method: "POST", signal: AbortSignal.timeout(5000) });
+    if (job.ended) return;
+    applyRunStatus(job.message, result);
+    if (result.status === "cancelling") {
+      if (result.media_processes === 0) job.message.cancelLabel = "媒体进程已停止，等待剪辑任务退出";
+      else void checkMediaStopped(job);
+    }
+  } catch (error) {
+    if (!job.ended) {
+      job.stopRequested = false;
+      job.message.status = "streaming";
+      job.message.cancelError = "未能确认取消请求。可以点击停止重试。";
+    }
+  } finally {
+    job.sendingCancel = false;
+    scheduleJobPaint(job);
+    renderComposer();
+  }
+}
+
+async function checkMediaStopped(job) {
+  for (let attempt = 0; attempt < 8 && state.job === job && !job.ended; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 350));
+    if (state.job !== job || job.ended) return;
+    try {
+      const data = await jsonRequest(runPath(job), { signal: AbortSignal.timeout(3000) });
+      if (data.media_processes === 0 && !job.ended) {
+        job.message.cancelLabel = "媒体进程已停止，等待剪辑任务退出";
+        scheduleJobPaint(job);
+        return;
+      }
+    } catch {
+      return;
+    }
+  }
+}
+
+async function recoverRunStatus(job) {
+  if (!job.message.runId) return;
+  if (job.stopRequested && !job.ended) await cancelJob(job);
+  // A lost stream may close before the worker finishes unwinding.
+  for (let attempt = 0; attempt < 10 && !job.ended; attempt++) {
+    let data;
+    try { data = await jsonRequest(runPath(job), { signal: AbortSignal.timeout(3000) }); }
+    catch { return; }
+    if (["cancelled", "completed", "error", "aborted_by_guard"].includes(data.status)) {
+      applyRunStatus(job.message, data);
+      job.ended = true;
+      return;
+    }
+    if (data.status === "cancelling") applyRunStatus(job.message, data);
+    scheduleJobPaint(job);
+    await new Promise(resolve => setTimeout(resolve, 900));
+  }
+}
+
+async function send() {
+  const session = state.active;
+  if (state.job) {
+    if (state.job.session !== session) toast(t("有一轮任务正在运行，当前草稿已保留。"));
+    return;
+  }
+  const draft = session.draft;
+  if (!draft.text.trim() && !draft.reference) return;
+  closePicker(false);
+  const content = composeRequest(draft);
+  const display = draft.text.trim() || t("引用剪辑计划 {0}", draft.reference.filename);
+  const id = Date.now().toString(36);
+  const user = {
+    id: "u_" + id, role: "user", content, displayContent: display, movies: [...draft.movies],
+    mode: draft.mode, reference: draft.reference,
+    contextLabel: [draft.movies.length ? draft.movies.join("、") : "", draft.reference?.label,
+      { script: t("只写剧本"), render: t("生成成片") }[draft.mode]].filter(Boolean).join("　·　"),
+  };
+  const message = {
+    id: "a_" + id, role: "assistant", content: "", liveDraft: "", status: "streaming",
+    elapsedSec: 0, traces: [], media: [], plans: [],
+  };
+  if (!session.messages.length) session.title = display.length > 34 ? display.slice(0, 34) + "…" : display;
+  session.messages.push(user, message);
+  draft.reference = null;
+  draft.text = "";
+  $("prompt").value = "";
+  const job = { session, message, startedAt: Date.now(), ended: false, stopRequested: false, frame: null };
+  state.job = job;
+  renderSessionList();
+  appendMessage(user);
+  appendMessage(message);
+  renderComposer();
+  goLatest();
+  save();
+  const timer = setInterval(() => {
+    message.elapsedSec = (Date.now() - job.startedAt) / 1000;
+    scheduleJobPaint(job);
+  }, 500);
+  try {
+    await streamChat(content, session.threadId, (event, data) => {
+      reduceRun(message, event, data);
+      if (event === "status") {
+        save();
+        if (job.stopRequested) void cancelJob(job);
+      }
+      if (event === "done") job.ended = true;
+      if (event === "plan_updated") void refresh("plans");
+      if (event === "media_created") void refresh("outputs");
+      if (event !== "token_delta") saveSoon();
+      scheduleJobPaint(job);
+    });
+    if (!job.ended) await recoverRunStatus(job);
+  } catch (error) {
+    message.error = error.message;
+    if (message.runId) await recoverRunStatus(job);
+    else message.status = "error";
+  } finally {
+    clearInterval(timer);
+    if (job.frame != null) cancelAnimationFrame(job.frame);
+    if (!job.ended && ["streaming", "cancelling"].includes(message.status)) {
+      message.status = "interrupted";
+      message.error = "连接已中断，任务退出状态暂未确认。";
+      message.content ||= message.liveDraft;
+      message.liveDraft = "";
+    }
+    state.job = null;
+    renderComposer();
+    renderSessionList();
+    paintJob(job);
+    save();
+    void refresh("outputs");
+    void refresh("plans");
+  }
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(t("已复制"));
+  } catch {
+    window.prompt(t("复制下方内容"), text);
+  }
+}
+
+function openSessionDetails() {
+  $("sessionDetails").innerHTML = `<label for="renameSession" class="small">${t("会话名称")}</label>
+    <input class="field rename-field" id="renameSession" value="${esc(state.active.title)}" maxlength="100">
+    <p class="small">${t("会话编号")}　${esc(state.active.threadId)}</p>
+    <div class="actions">${button("rename-session", t("保存名称"), "check", "", "action-button primary")}
+      ${button("copy-thread", t("复制会话编号"), "copy")}
+      ${button("remove-session", t("从本机列表移除"), "close", "", "action-button danger")}</div>`;
+  $("sessionDialog").showModal();
+}
+
+function toggleSearch() {
+  const search = $("sessionSearch");
+  search.hidden = !search.hidden;
+  document.querySelector('[data-action="search"]').setAttribute("aria-expanded", String(!search.hidden));
+  if (search.hidden) search.value = "";
+  else search.focus();
+  renderSessionList();
+}
+
+function messageFor(target) {
+  const article = target.closest(".turn.assistant");
+  return [...views.values()].find(view => view.article === article)?.message;
+}
+
+const actions = {
+  sessions: toggleSidebar,
+  search: toggleSearch,
+  new() {
+    selectSession(newSession());
+    $("prompt").focus();
+  },
+  "select-session"(id) {
+    selectSession(state.sessions.find(session => session.id === id));
+    if (!desktop.matches) $("prompt").focus();
+  },
+  "session-options": openSessionDetails,
+  "copy-thread"() { void copyText(state.active.threadId); },
+  "rename-session"() {
+    const title = $("renameSession").value.trim();
+    if (!title) return;
+    state.active.title = title;
+    $("sessionDialog").close();
+    renderSessionList();
+    save();
+  },
+  "remove-session"() {
+    if (state.job?.session === state.active) return toast(t("请等待任务结束后再移除会话。"));
+    const index = state.sessions.indexOf(state.active);
+    state.sessions.splice(index, 1);
+    $("sessionDialog").close();
+    selectSession(state.sessions.find(session => session.messages.length) || newSession());
+    save();
+  },
+  refresh() { void connect(); },
+  library(_, trigger) { openPanel("library", trigger); },
+  outputs(_, trigger) { openPanel("outputs", trigger); },
+  plans(_, trigger) {
+    state.panel.plan = null;
+    state.panel.raw = false;
+    openPanel("plans", trigger);
+  },
+  "panel-tab"(value, trigger) { openPanel(value, trigger); },
+  panel(_, trigger) {
+    if (state.panel.open) closePanel();
+    else openPanel(state.panel.tab, trigger);
+  },
+  "close-panel"() { closePanel(); },
+  "expand-panel"() {
+    state.panel.expanded = !state.panel.expanded;
+    syncLayout();
+  },
+  "reload-panel"() {
+    const kind = state.panel.tab === "library" ? "movies" : state.panel.tab;
+    void refresh(kind);
+    toast(t("正在刷新列表"));
+  },
+  "cite-movie"(value) {
+    if (!state.active.draft.movies.includes(value)) toggleMovie(value);
+    if (panelOverlay.matches || state.panel.expanded) closePanel(false);
+    $("prompt").focus();
+  },
+  "open-plan"(value, trigger) {
+    state.active.selectedPlan = value;
+    state.panel.plan = value;
+    state.panel.raw = false;
+    openPanel("plans", trigger);
+    $("panelScroll").scrollTop = 0;
+    if (!state.plans.some(item => item.filename === value)) void refresh("plans");
+  },
+  "all-plans"() {
+    state.panel.plan = null;
+    state.active.selectedPlan = null;
+    renderPlansPanel();
+  },
+  "raw-plan"() {
+    state.panel.raw = !state.panel.raw;
+    renderPlansPanel();
+    $("panelScroll").scrollTop = 0;
+    $("panelFooter").querySelector('[data-action="raw-plan"]')?.focus();
+  },
+  "quote-plan"() { usePlan(null); },
+  "quote-clip"(value) { usePlan(null, Number(value)); },
+  "render-plan"() { usePlan("render"); },
+  "open-output"(value, trigger, message) {
+    const item = mediaFrom("open-output", message, value);
+    if (item) showSelectedMedia(item, trigger);
+  },
+  "media-panel"(value, trigger, message) {
+    const item = mediaFrom("media-panel", message, value);
+    if (item) showSelectedMedia(item, trigger);
+  },
+  "play-inline"(value, _, message) {
+    const item = mediaFrom("play-inline", message, value);
+    if (item) showInline(message, item, true);
+  },
+  fullscreen() {
+    if (!state.panel.media) return;
+    const item = state.panel.media;
+    const resume = player.playing;
+    $("previewTitle").textContent = outputTitle(item);
+    $("previewDialog").showModal();
+    state.playback = { surface: "fullscreen", item };
+    player.show(item, $("fullscreenPlayer"), resume);
+  },
+  picker(_, trigger) {
+    if ($("picker").hidden) openPicker(trigger);
+    else closePicker(true);
+  },
+  "movie-choice"(value) { toggleMovie(value, true); },
+  "remove-movie"(value) {
+    toggleMovie(value);
+    $("prompt").focus();
+  },
+  "clear-reference"() {
+    state.active.draft.reference = null;
+    renderComposer();
+    $("prompt").focus();
+    saveSoon();
+  },
+  settings() {
+    const dialog = $("settingsDialog");
+    dialog.querySelectorAll('input[name="theme"]').forEach(input => { input.checked = input.value === preferences.theme; });
+    $("interfaceLanguage").value = preferences.language;
+    $("interfaceFont").value = preferences.font;
+    dialog.showModal();
+  },
+  inspiration(value) {
+    const idea = inspirationPrompt(value);
+    if (idea) addToDraft(idea);
+  },
+  starter(value) {
+    const index = Number(value);
+    const starter = starters[index];
+    if (!starter) return;
+    if (index === 3) {
+      state.active.draft.mode = "script";
+      $("mode").value = "script";
+    }
+    addToDraft(preferences.language === "en" ? englishStarters[index] : starter[2]);
+  },
+  activity(_, __, message) {
+    if (!message) return;
+    message.traceOpen = !message.traceOpen;
+    const view = views.get(message.id);
+    if (view) updateTurn(view);
+    saveSoon();
+  },
+  "copy-reply"(_, __, message) { if (message?.content) void copyText(message.content); },
+  "copy-log"(_, __, message) { if (message?.logFile) void copyText("data/logs/" + message.logFile); },
+  "restore-prompt"(_, __, message) { if (message) recoverDraft(message); },
+  latest: goLatest,
+  stop() {
+    const job = state.job;
+    if (!job || job.stopRequested || job.ended) return;
+    job.stopRequested = true;
+    job.message.cancelError = "";
+    job.message.status = "cancelling";
+    scheduleJobPaint(job);
+    renderComposer();
+    // If still connecting, the first status frame supplies the server run ID.
+    if (job.message.runId) void cancelJob(job);
+  },
+};
+
+function addToDraft(text) {
+  const existing = $("prompt").value;
+  setDraft(existing.trim() ? existing + "\n\n" + text : text);
+  $("prompt").focus();
+}
+
+function renderWelcome() {
+  renderInspiration($("inspirationStrip"));
+  $("shortcuts").innerHTML = starters.map(([symbol, label], index) => button("starter", t(label), symbol, index, "shortcut")).join("");
+}
+
+function relabelWorkspace() {
+  syncLayout();
+  renderWelcome();
+  renderSessionList();
+  renderComposer();
+  connectionLabel($("connectionText").dataset.statusLabel || "正在连接本地工作台");
+  for (const view of views.values()) updateTurn(view);
+  const userMessages = state.active.messages.filter(message => message.role === "user");
+  $("thread").querySelectorAll(".turn.user").forEach((article, index) => {
+    updateUserContext(article, userMessages[index]);
+  });
+  $("panelTabs").dataset.current = "";
+  if (state.panel.open) renderPanel({ retainPlayback: true });
+}
+
+function dismissOverlay() {
+  if (state.sidebarOverlay) {
+    state.sidebarOverlay = false;
+    syncLayout();
+    document.querySelector(".rail [data-action='sessions']").focus();
+  } else if (state.panel.open) closePanel();
+}
+
+function bind() {
+  $("settingsDialog").addEventListener("change", event => {
+    const { name, value } = event.target;
+    if (!["theme", "language", "font"].includes(name)) return;
+    changePreference(name, value);
+    if (name === "language") relabelWorkspace();
+    if (name === "font") resizePrompt();
+  });
+  document.addEventListener("click", event => {
+    const target = event.target.closest("[data-action]");
+    if (target && Object.hasOwn(actions, target.dataset.action)) {
+      actions[target.dataset.action](target.dataset.value, target, messageFor(target));
+    }
+    if (!$("picker").hidden && !event.target.closest("#picker, #composer") && !target?.closest('[data-action="picker"]')) {
+      closePicker();
+    }
+  });
+  $("scrim").addEventListener("click", dismissOverlay);
+  $("composer").addEventListener("submit", event => {
+    event.preventDefault();
+    void send();
+  });
+  $("prompt").addEventListener("input", event => {
+    state.active.draft.text = $("prompt").value;
+    resizePrompt();
+    renderComposer();
+    saveSoon();
+    if (event.isComposing) return;
+    const end = $("prompt").selectionStart;
+    const match = $("prompt").value.slice(0, end).match(/(?:^|\s)([@＠])([^\s@＠]{0,32})$/u);
+    if (match) {
+      state.atQuery = { start: end - match[2].length - 1, end };
+      openPicker($("prompt"), match[2]);
+    } else if (state.movieTrigger === $("prompt")) closePicker();
+  });
+  $("mode").addEventListener("change", () => {
+    state.active.draft.mode = $("mode").value;
+    saveSoon();
+  });
+  $("movieSearch").addEventListener("input", renderMovieChoices);
+  $("sessionSearch").addEventListener("input", renderSessionList);
+  $("viewport").addEventListener("scroll", syncFollowing, { passive: true });
+  new ResizeObserver(() => { if (state.following && !$("viewport").hidden) goLatest(); }).observe($("dock"));
+  for (const query of [desktop, panelOverlay, compactWorkspace]) {
+    query.addEventListener("change", () => {
+      if (!compactWorkspace.matches) state.sidebarOverlay = false;
+      syncLayout();
+    });
+  }
+  $("panelContent").addEventListener("input", event => {
+    if (event.target.id === "outputSearch") {
+      state.outputFilter = event.target.value;
+      updateOutputRows();
+    }
+    if (event.target.id === "librarySearch") {
+      state.libraryFilter = event.target.value;
+      updateLibraryRows();
+    }
+  });
+  $("panelContent").addEventListener("change", event => {
+    if (event.target.id === "outputType") {
+      state.outputType = event.target.value;
+      updateOutputRows();
+    }
+  });
+  $("previewDialog").addEventListener("close", () => {
+    if (state.panel.open && state.panel.tab === "outputs") placePanelPlayer(player.playing);
+    else player.pause();
+  });
+  $("panelTabs").addEventListener("keydown", event => {
+    const tabs = [...$("panelTabs").querySelectorAll('[role="tab"]')];
+    const index = tabs.indexOf(event.target);
+    if (index < 0) return;
+    const next = {
+      ArrowLeft: (index + tabs.length - 1) % tabs.length,
+      ArrowRight: (index + 1) % tabs.length,
+      Home: 0,
+      End: tabs.length - 1,
+    }[event.key];
+    if (next == null) return;
+    event.preventDefault();
+    openPanel(tabs[next].dataset.value);
+  });
+  document.addEventListener("keydown", event => {
+    if (event.isComposing || event.keyCode === 229) return;
+    const dialogs = $("settingsDialog").open || $("sessionDialog").open || $("previewDialog").open;
+    if (dialogs) return;
+    const pickerVisible = !$("picker").hidden;
+    if (pickerVisible && (event.target.closest("#picker") || event.target === $("prompt"))) {
+      const options = [...$("movieChoices").querySelectorAll("button:enabled")];
+      const index = options.indexOf(event.target);
+      if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+        event.preventDefault();
+        const next = event.key === "ArrowDown" ? index + 1 : index < 0 ? options.length - 1 : index - 1;
+        if (next < 0) $("movieSearch").focus();
+        else options[Math.min(next, options.length - 1)]?.focus();
+        return;
+      }
+      if (event.key === "Enter" && index < 0 && !event.shiftKey) {
+        event.preventDefault();
+        options[0]?.click();
         return;
       }
     }
-  } catch {
-    // 忽略损坏缓存
-  }
-  createNewSession(false);
-}
-
-function getActiveSession() {
-  return state.sessions.find((s) => s.id === state.activeSessionId) || null;
-}
-
-function createNewSession(renderNow = true) {
-  if (state.isStreaming) return;
-  const threadId = generateThreadId();
-  const session = {
-    id: threadId,
-    threadId,
-    title: "新剪辑会话",
-    createdAt: new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }),
-    messages: [],
-  };
-  state.sessions.unshift(session);
-  state.activeSessionId = session.id;
-  saveSessions();
-  if (renderNow) {
-    renderSessionList();
-    renderChat();
-    dom.promptInput.focus();
-  }
-}
-
-function switchSession(sessionId) {
-  if (state.isStreaming || sessionId === state.activeSessionId) return;
-  state.activeSessionId = sessionId;
-  renderSessionList();
-  renderChat();
-}
-
-function deleteSession(sessionId, ev) {
-  ev.stopPropagation();
-  if (state.isStreaming) return;
-  state.sessions = state.sessions.filter((s) => s.id !== sessionId);
-  if (state.sessions.length === 0) {
-    createNewSession(false);
-  } else if (state.activeSessionId === sessionId) {
-    state.activeSessionId = state.sessions[0].id;
-  }
-  saveSessions();
-  renderSessionList();
-  renderChat();
-}
-
-// =========================================================
-// 后端数据拉取（健康检查 / 电影库 / 成品画廊 / 剪辑计划）
-// =========================================================
-async function checkHealth() {
-  try {
-    const res = await fetch(resolveUrl("/api/health"));
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    dom.apiStatusDot.className = "status-dot online";
-    dom.apiStatusText.textContent = "后端已连接 · FastAPI";
-    return true;
-  } catch {
-    dom.apiStatusDot.className = "status-dot offline";
-    dom.apiStatusText.textContent = "未连接后端 (127.0.0.1:8000)";
-    return false;
-  }
-}
-
-async function fetchMovies() {
-  try {
-    const res = await fetch(resolveUrl("/api/movies"));
-    const data = await res.json();
-    state.movies = data.movies || [];
-    renderMovies();
-  } catch {
-    dom.movieList.innerHTML = `<div class="empty-hint">连接失败，请先启动 api_server.py</div>`;
-  }
-}
-
-async function fetchOutputs() {
-  try {
-    const res = await fetch(resolveUrl("/api/outputs"));
-    const data = await res.json();
-    state.outputs = data.outputs || [];
-    renderGallery();
-  } catch {
-    dom.galleryList.innerHTML = `<div class="empty-hint">无法拉取成品列表</div>`;
-  }
-}
-
-async function fetchPlans() {
-  try {
-    const res = await fetch(resolveUrl("/api/plans"));
-    const data = await res.json();
-    state.plans = data.plans || [];
-    renderPlans();
-  } catch {
-    dom.plansList.innerHTML = `<div class="empty-hint">无法拉取计划列表</div>`;
-  }
-}
-
-async function refreshAllWorkspaceData() {
-  const online = await checkHealth();
-  if (online) {
-    await Promise.all([fetchMovies(), fetchOutputs(), fetchPlans()]);
-  }
-}
-
-// =========================================================
-// 渲染：左侧栏 & 右侧栏
-// =========================================================
-function renderSessionList() {
-  dom.sessionCount.textContent = String(state.sessions.length);
-  const active = getActiveSession();
-  if (active) {
-    dom.activeSessionTitle.textContent = active.title;
-    dom.activeThreadPill.textContent = `thread: ${active.threadId}`;
-  }
-
-  dom.sessionList.innerHTML = state.sessions
-    .map(
-      (s) => `
-      <div class="session-item ${s.id === state.activeSessionId ? "active" : ""}" data-session-id="${escapeHtml(s.id)}">
-        <div class="session-item-main">
-          <div class="session-item-title">${escapeHtml(s.title)}</div>
-          <div class="session-item-meta">${escapeHtml(s.createdAt)} · ${s.messages.length} 条消息</div>
-        </div>
-        <button class="btn-delete-session" data-delete-id="${escapeHtml(s.id)}" title="删除会话" type="button">✕</button>
-      </div>`
-    )
-    .join("");
-
-  dom.sessionList.querySelectorAll(".session-item").forEach((el) => {
-    el.addEventListener("click", () => switchSession(el.dataset.sessionId));
-  });
-  dom.sessionList.querySelectorAll(".btn-delete-session").forEach((btn) => {
-    btn.addEventListener("click", (ev) => deleteSession(btn.dataset.deleteId, ev));
-  });
-}
-
-function renderMovies() {
-  if (!state.movies.length) {
-    dom.movieList.innerHTML = `<div class="empty-hint">未检测到电影文件</div>`;
-    return;
-  }
-  dom.movieList.innerHTML = state.movies
-    .map(
-      (m) => `
-      <div class="movie-card" data-movie="${escapeHtml(m.movie_name)}" title="点击快速填充提示词">
-        <div class="movie-card-title">🎞️ 《${escapeHtml(m.movie_name)}》</div>
-        <div class="movie-card-tags">
-          <span class="mini-tag ${m.has_video ? "ok" : ""}">${m.has_video ? "MP4 就绪" : "缺视频"}</span>
-          <span class="mini-tag ${m.has_transcript ? "ok" : ""}">${m.dialogue_count ?? 0} 条台词</span>
-        </div>
-        ${m.time_span ? `<div class="movie-card-span">${escapeHtml(m.time_span)}</div>` : ""}
-      </div>`
-    )
-    .join("");
-
-  dom.movieList.querySelectorAll(".movie-card").forEach((card) => {
-    card.addEventListener("click", () => {
-      const name = card.dataset.movie;
-      dom.promptInput.value = `帮我从《${name}》里找一个最经典的搞笑片段，剪成 12 秒以内的小视频。`;
-      autoResizeTextarea();
-      dom.promptInput.focus();
-    });
-  });
-}
-
-function renderGallery() {
-  const filtered = state.outputs.filter((item) => {
-    if (state.outputFilter === "all") return true;
-    return item.media_type === state.outputFilter;
-  });
-
-  if (!filtered.length) {
-    dom.galleryList.innerHTML = `<div class="empty-hint">当前分类下暂无成品</div>`;
-    return;
-  }
-
-  dom.galleryList.innerHTML = filtered
-    .map((item) => {
-      const isGif = item.media_type === "gif";
-      const mediaUrl = resolveUrl(item.url);
-      return `
-      <div class="gallery-item" data-filename="${escapeHtml(item.filename)}">
-        <div class="gallery-item-top">
-          <span class="gallery-item-name" title="${escapeHtml(item.filename)}">${escapeHtml(item.filename)}</span>
-          <span class="media-type-badge ${isGif ? "gif" : ""}">${isGif ? "GIF" : "MP4"}</span>
-        </div>
-        ${isGif ? `<img class="gallery-thumb" src="${escapeHtml(mediaUrl)}" loading="lazy" alt="${escapeHtml(item.filename)}" />` : ""}
-        <div class="gallery-item-meta">
-          <span>${formatSizeKb(item.size_kb)}</span>
-          <span>${escapeHtml(item.modified_at || "")}</span>
-        </div>
-      </div>`;
-    })
-    .join("");
-
-  dom.galleryList.querySelectorAll(".gallery-item").forEach((el) => {
-    el.addEventListener("click", () => {
-      const item = state.outputs.find((x) => x.filename === el.dataset.filename);
-      if (item) openMediaModal(item);
-    });
-  });
-}
-
-function renderPlans() {
-  if (!state.plans.length) {
-    dom.plansList.innerHTML = `<div class="empty-hint">暂无落盘剪辑计划（/plans/*.json）</div>`;
-    return;
-  }
-  dom.plansList.innerHTML = state.plans
-    .map(
-      (p) => `
-      <div class="plan-card" data-plan-file="${escapeHtml(p.filename)}">
-        <div class="plan-card-title">📋 ${escapeHtml(p.title || p.filename)}</div>
-        <div class="plan-card-sub">
-          <span>${escapeHtml(p.filename)}</span>
-          <span>${p.segment_count != null ? `${p.segment_count} 个片段` : ""}</span>
-        </div>
-      </div>`
-    )
-    .join("");
-
-  dom.plansList.querySelectorAll(".plan-card").forEach((card) => {
-    card.addEventListener("click", () => {
-      const plan = state.plans.find((p) => p.filename === card.dataset.planFile);
-      if (plan) openPlanModal(plan);
-    });
-  });
-}
-
-// =========================================================
-// 渲染：聊天主视图 + 折叠协作卡片 + 内嵌媒体播放
-// =========================================================
-function renderChat() {
-  const session = getActiveSession();
-  if (!session || session.messages.length === 0) {
-    dom.chatContainer.innerHTML = `
-      <div class="welcome-view">
-        <div class="welcome-badge">🎬 DeepAgents 多智能体影视剪辑工作台</div>
-        <h2 class="welcome-title">把一句话剪辑想法，交给你的 AI 导演组</h2>
-        <p class="welcome-desc">
-          主导演自动拆解任务并落盘剪辑计划，剧本考据员检索台词边界，剪辑师并发调用 FFmpeg 完成裁剪、转场混剪与高清动图制作。
-        </p>
-        <div class="starter-grid">
-          ${STARTER_PROMPTS.map(
-            (s, idx) => `
-            <div class="starter-card" data-starter-idx="${idx}">
-              <div class="starter-icon">${s.icon}</div>
-              <div class="starter-title">${escapeHtml(s.title)}</div>
-              <div class="starter-sub">${escapeHtml(s.sub)}</div>
-            </div>`
-          ).join("")}
-        </div>
-      </div>`;
-
-    dom.chatContainer.querySelectorAll(".starter-card").forEach((card) => {
-      card.addEventListener("click", () => {
-        const prompt = STARTER_PROMPTS[Number(card.dataset.starterIdx)].prompt;
-        dom.promptInput.value = prompt;
-        autoResizeTextarea();
-        sendMessage();
-      });
-    });
-    return;
-  }
-
-  dom.chatContainer.innerHTML = "";
-  for (const msg of session.messages) {
-    dom.chatContainer.appendChild(buildMessageElement(msg));
-  }
-  scrollToBottom(false);
-}
-
-function buildTraceStepHtml(step) {
-  const actor = step.actor || "coordinator";
-  const label = step.actor_label || ACTOR_LABELS[actor] || "🤖 智能体";
-
-  if (step.kind === "status") {
-    return `
-      <div class="trace-step coordinator">
-        <span class="actor-chip coordinator">🎬 系统</span>
-        <div class="trace-step-content">${escapeHtml(step.text)}</div>
-      </div>`;
-  }
-
-  if (step.kind === "error") {
-    return `
-      <div class="trace-step error">
-        <span class="actor-chip coordinator">⚠ 异常</span>
-        <div class="trace-step-content">${escapeHtml(step.text)}</div>
-      </div>`;
-  }
-
-  if (step.kind === "actor_text") {
-    return `
-      <div class="trace-step ${escapeHtml(actor)}">
-        <span class="actor-chip ${escapeHtml(actor)}">${escapeHtml(label)}</span>
-        <div class="trace-step-content">${escapeHtml(step.text)}</div>
-      </div>`;
-  }
-
-  if (step.kind === "tool_call") {
-    const argsStr = typeof step.args === "string" ? step.args : JSON.stringify(step.args ?? {}, null, 2);
-    const durStr = step.duration_sec != null ? ` · ${step.duration_sec}s` : "";
-    let statusBadge = "";
-    if (step.status === "running") {
-      statusBadge = `<span class="tool-status-pill running"><span class="mini-spinner"></span>执行中</span>`;
-    } else if (step.status === "ok") {
-      statusBadge = `<span class="tool-status-pill ok">✓ OK${escapeHtml(durStr)}</span>`;
-    } else if (step.status === "fail") {
-      statusBadge = `<span class="tool-status-pill fail">✕ FAIL${escapeHtml(durStr)}</span>`;
-    } else if (step.status === "done") {
-      statusBadge = `<span class="tool-status-pill ok">✓ 完成${escapeHtml(durStr)}</span>`;
-    }
-
-    const tcAttr = step.tool_call_id ? ` data-tool-call-id="${escapeHtml(step.tool_call_id)}"` : "";
-    return `
-      <div class="trace-step ${escapeHtml(actor)} ${step.status === "running" ? "is-running" : ""}"${tcAttr}>
-        <span class="actor-chip ${escapeHtml(actor)}">${escapeHtml(label)}</span>
-        <div class="trace-step-content">
-          <div class="trace-tool-line">
-            <span>🔧 调用工具</span>
-            <span class="tool-name-tag">${escapeHtml(step.tool_name)}</span>
-            ${statusBadge}
-          </div>
-          ${argsStr && argsStr !== "{}" ? `<div class="trace-payload">${escapeHtml(argsStr)}</div>` : ""}
-          ${
-            step.result_preview
-              ? `<div class="trace-result-box"><span class="trace-result-label">返回</span>${escapeHtml(step.result_preview)}</div>`
-              : ""
-          }
-        </div>
-      </div>`;
-  }
-
-  if (step.kind === "tool_result") {
-    const durStr = step.duration_sec != null ? ` · ${step.duration_sec}s` : "";
-    const okTag =
-      step.ok === true
-        ? `<span class="tool-status-pill ok">✓ OK${escapeHtml(durStr)}</span>`
-        : step.ok === false
-        ? `<span class="tool-status-pill fail">✕ FAIL${escapeHtml(durStr)}</span>`
-        : durStr
-        ? `<span class="tool-status-pill ok">✓ 完成${escapeHtml(durStr)}</span>`
-        : "";
-    return `
-      <div class="trace-step ${escapeHtml(actor)}">
-        <span class="actor-chip ${escapeHtml(actor)}">${escapeHtml(label)}</span>
-        <div class="trace-step-content">
-          <div class="trace-tool-line">
-            <span>📦 工具返回</span>
-            <span class="tool-name-tag">${escapeHtml(step.tool_name)}</span>
-            ${okTag}
-          </div>
-          ${step.preview ? `<div class="trace-payload">${escapeHtml(step.preview)}</div>` : ""}
-        </div>
-      </div>`;
-  }
-
-  return "";
-}
-
-function buildMediaDeckHtml(mediaList) {
-  if (!mediaList || mediaList.length === 0) return "";
-
-  // 去重（按 filename 保留最新）
-  const uniqueMap = new Map();
-  for (const m of mediaList) {
-    uniqueMap.set(m.filename, m);
-  }
-  const allItems = Array.from(uniqueMap.values());
-
-  // 如果本次产生了混剪拼接成片（concat_video_clips）或 GIF，则把多个临时 seg/cut 片段收进折叠条
-  const hasMontage = allItems.some((m) => m.tool_name === "concat_video_clips");
-  const primaryItems = hasMontage
-    ? allItems.filter((m) => m.tool_name !== "cut_video_clip")
-    : allItems;
-  const tempItems = hasMontage
-    ? allItems.filter((m) => m.tool_name === "cut_video_clip")
-    : [];
-
-  const primaryHtml = primaryItems
-    .map((m) => {
-      const isGif = m.media_type === "gif";
-      const src = resolveUrl(m.url) + `?t=${encodeURIComponent(m.ts || Date.now())}`;
-      const dl = resolveUrl(m.download_url || `/api/download/${encodeURIComponent(m.filename)}`);
-      const metaParts = [];
-      if (m.duration_sec != null) metaParts.push(`${m.duration_sec}s`);
-      if (m.size_kb != null) metaParts.push(formatSizeKb(m.size_kb));
-
-      return `
-      <div class="media-card">
-        <div class="media-card-header">
-          <div class="media-card-info">
-            <span class="media-type-badge ${isGif ? "gif" : ""}">${isGif ? "GIF" : "MP4"}</span>
-            <span class="media-filename">${escapeHtml(m.filename)}</span>
-            <span class="media-meta-text">${escapeHtml(metaParts.join(" · "))}</span>
-          </div>
-          <div class="media-card-actions">
-            <button class="btn-secondary-sm" data-preview-file="${escapeHtml(m.filename)}" type="button">⤢ 放大</button>
-            <a class="btn-secondary-sm" href="${escapeHtml(dl)}" download="${escapeHtml(m.filename)}">⬇ 一键下载</a>
-          </div>
-        </div>
-        <div class="media-player-wrap">
-          ${
-            isGif
-              ? `<img src="${escapeHtml(src)}" alt="${escapeHtml(m.filename)}" />`
-              : `<video controls preload="metadata" src="${escapeHtml(src)}"></video>`
-          }
-        </div>
-      </div>`;
-    })
-    .join("");
-
-  const tempHtml =
-    tempItems.length > 0
-      ? `
-      <details class="temp-clips-details">
-        <summary>🎞️ 查看本次混剪生成的 ${tempItems.length} 个中间分镜片段</summary>
-        <div class="temp-clips-grid">
-          ${tempItems
-            .map(
-              (t) => `
-              <div class="temp-clip-chip" data-preview-file="${escapeHtml(t.filename)}" title="点击预览 ${escapeHtml(t.filename)}">
-                <span class="temp-clip-name">▶ ${escapeHtml(t.filename)}</span>
-                <span class="media-meta-text">${t.duration_sec != null ? `${t.duration_sec}s` : ""}</span>
-              </div>`
-            )
-            .join("")}
-        </div>
-      </details>`
-      : "";
-
-  return `<div class="media-deck">${primaryHtml}${tempHtml}</div>`;
-}
-
-function buildMessageElement(msg) {
-  const row = document.createElement("div");
-  row.className = `msg-row ${msg.role}`;
-  row.dataset.msgId = msg.id;
-
-  if (msg.role === "user") {
-    row.innerHTML = `<div class="user-bubble">${escapeHtml(msg.content)}</div>`;
-    return row;
-  }
-
-  const block = document.createElement("div");
-  block.className = "assistant-block";
-
-  // 1. 导演组实时协作折叠卡片
-  const traceOpen = msg.traceOpen ?? msg.status === "streaming";
-  const traceCard = document.createElement("div");
-  traceCard.className = `trace-card ${msg.status === "streaming" ? "streaming" : ""} ${traceOpen ? "open" : ""}`;
-
-  let statusIcon = `<span class="trace-check">✓</span>`;
-  let statusTitle = `导演组协作完成 · 共 ${(msg.traces || []).length} 步记录`;
-  if (msg.status === "streaming") {
-    statusIcon = `<span class="trace-spinner"></span>`;
-    statusTitle = msg.liveStatus || "导演组正在协同执行中...";
-  } else if (msg.status === "error") {
-    statusIcon = `<span class="trace-error-icon">✕</span>`;
-    statusTitle = "执行过程中出现异常";
-  }
-
-  traceCard.innerHTML = `
-    <div class="trace-header">
-      <div class="trace-header-left">
-        ${statusIcon}
-        <span class="trace-title">${escapeHtml(statusTitle)}</span>
-      </div>
-      <div class="trace-header-right">
-        <span class="trace-steps-count">${(msg.traces || []).length} 步</span>
-        <span class="trace-timer">${formatElapsed(msg.elapsedSec || 0)}</span>
-        <span class="trace-chevron">▼</span>
-      </div>
-    </div>
-    <div class="trace-body">
-      <div class="trace-steps-list">${(msg.traces || []).map(buildTraceStepHtml).join("")}</div>
-      <div class="trace-live-stream ${msg.liveThinking?.text ? "" : "hidden"}">
-        <div class="trace-live-header">
-          <span class="actor-chip ${escapeHtml(msg.liveThinking?.actor || "coordinator")}">${escapeHtml(msg.liveThinking?.actor_label || "🎬 主导演")}</span>
-          <span class="trace-live-tag">${msg.liveThinking?.kind === "reasoning" ? "🧠 实时深度思考" : "✍️ 实时生成中"}</span>
-        </div>
-        <div class="trace-live-text">${escapeHtml(msg.liveThinking?.text || "")}</div>
-      </div>
-    </div>
-    ${
-      msg.logFile
-        ? `<div class="trace-footer">
-            <span class="trace-log-path">📄 本地日志: <code>data/logs/${escapeHtml(msg.logFile)}</code></span>
-            <button class="btn-copy-log" type="button">复制路径</button>
-          </div>`
-        : ""
-    }
-  `;
-
-  traceCard.querySelector(".trace-header").addEventListener("click", () => {
-    msg.traceOpen = !traceCard.classList.contains("open");
-    traceCard.classList.toggle("open", msg.traceOpen);
-  });
-
-  const copyBtn = traceCard.querySelector(".btn-copy-log");
-  if (copyBtn && msg.logFile) {
-    copyBtn.addEventListener("click", async () => {
-      const relPath = `data/logs/${msg.logFile}`;
-      try {
-        await navigator.clipboard.writeText(relPath);
-        copyBtn.textContent = "✓ 已复制";
-        setTimeout(() => {
-          copyBtn.textContent = "复制路径";
-        }, 1500);
-      } catch {
-        window.prompt("复制以下日志路径：", relPath);
-      }
-    });
-  }
-
-  block.appendChild(traceCard);
-
-  // 2. 最终文本回答 / 实时打字机流式区（Markdown 渲染）
-  const displayMd = msg.content || msg.liveDraft || "";
-  const isDraftStreaming = !msg.content && Boolean(msg.liveDraft) && msg.status === "streaming";
-  const mdDiv = document.createElement("div");
-  mdDiv.className = `assistant-markdown ${isDraftStreaming ? "is-streaming" : ""} ${displayMd ? "" : "hidden"}`;
-  if (displayMd) {
-    mdDiv.innerHTML = renderMarkdown(displayMd);
-  }
-  block.appendChild(mdDiv);
-
-  // 3. 聊天气泡内嵌视频 / GIF 交付区
-  if (msg.media && msg.media.length > 0) {
-    const wrap = document.createElement("div");
-    wrap.innerHTML = buildMediaDeckHtml(msg.media);
-    wrap.querySelectorAll("[data-preview-file]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const fname = el.dataset.previewFile;
-        const found = msg.media.find((m) => m.filename === fname);
-        if (found) openMediaModal(found);
-      });
-    });
-    block.appendChild(wrap.firstElementChild);
-  }
-
-  row.appendChild(block);
-  return row;
-}
-
-function updateMessageElementInPlace(msg) {
-  const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
-  const fresh = buildMessageElement(msg);
-  if (existing) {
-    existing.replaceWith(fresh);
-  } else {
-    dom.chatContainer.appendChild(fresh);
-  }
-  // 如果折叠面板打开且正在流式输出，自动把内部日志滚到底部
-  if (msg.status === "streaming") {
-    const traceBody = fresh.querySelector(".trace-body");
-    if (traceBody) traceBody.scrollTop = traceBody.scrollHeight;
-  }
-  scrollToBottom(false);
-}
-
-// =========================================================
-// 发送消息 + SSE 流式消费
-// =========================================================
-async function sendMessage() {
-  const text = dom.promptInput.value.trim();
-  if (!text || state.isStreaming) return;
-
-  const session = getActiveSession();
-  if (!session) return;
-
-  // 首次发消息自动取前 18 字作为会话标题
-  if (session.messages.length === 0) {
-    session.title = text.length > 18 ? `${text.slice(0, 18)}…` : text;
-  }
-
-  const userMsg = {
-    id: `u_${Date.now()}`,
-    role: "user",
-    content: text,
-  };
-  const aiMsg = {
-    id: `a_${Date.now() + 1}`,
-    role: "assistant",
-    content: "",
-    liveDraft: "",
-    liveThinking: null,
-    status: "streaming",
-    liveStatus: "正在唤醒导演组...",
-    traceOpen: true,
-    elapsedSec: 0,
-    traces: [],
-    media: [],
-  };
-
-  session.messages.push(userMsg, aiMsg);
-  dom.promptInput.value = "";
-  autoResizeTextarea();
-
-  state.isStreaming = true;
-  state.abortController = new AbortController();
-  syncComposerState();
-  renderSessionList();
-  renderChat();
-
-  const startMs = Date.now();
-  const timerId = setInterval(() => {
-    aiMsg.elapsedSec = (Date.now() - startMs) / 1000;
-    const timerEl = dom.chatContainer.querySelector(
-      `[data-msg-id="${CSS.escape(aiMsg.id)}"] .trace-timer`
-    );
-    if (timerEl) timerEl.textContent = formatElapsed(aiMsg.elapsedSec);
-  }, 500);
-
-  try {
-    const response = await fetch(resolveUrl("/api/chat/stream"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        message: text,
-        thread_id: session.threadId,
-        recursion_limit: 80,
-      }),
-      signal: state.abortController.signal,
-    });
-
-    if (!response.ok || !response.body) {
-      throw new Error(`后端响应异常 (HTTP ${response.status})，请检查 api_server.py 是否已启动。`);
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      // SSE 规范以空行 (\n\n 或 \r\n\r\n) 分隔每帧事件
-      const frames = buffer.split(/\r?\n\r?\n/);
-      buffer = frames.pop() || "";
-
-      for (const frame of frames) {
-        if (!frame.trim()) continue;
-        const parsed = parseSseFrame(frame);
-        if (!parsed) continue;
-        handleSseEvent(aiMsg, parsed.event, parsed.data);
-      }
-    }
-
-    if (aiMsg.status === "streaming") {
-      aiMsg.status = "done";
-      aiMsg.traceOpen = false;
-    }
-  } catch (err) {
-    if (err.name === "AbortError") {
-      aiMsg.status = "done";
-      aiMsg.traces.push({ kind: "status", text: "用户手动中断了本次执行。" });
-      if (!aiMsg.content) aiMsg.content = "已中断本次剪辑任务。";
-    } else {
-      aiMsg.status = "error";
-      aiMsg.traces.push({ kind: "error", text: err.message || String(err) });
-      if (!aiMsg.content) {
-        aiMsg.content = `**请求失败**：${err.message || String(err)}\n\n请确认后端已在 \`D:\\agent_project_Role_Play\\code\` 下运行 \`uvicorn api_server:app --reload\`。`;
-      }
-    }
-  } finally {
-    clearInterval(timerId);
-    aiMsg.elapsedSec = (Date.now() - startMs) / 1000;
-    // 清理临时流式草稿与未结束的工具转圈态，避免持久化到 localStorage
-    if (!aiMsg.content && aiMsg.liveDraft) {
-      aiMsg.content = aiMsg.liveDraft;
-    }
-    aiMsg.liveDraft = "";
-    aiMsg.liveThinking = null;
-    for (const st of aiMsg.traces) {
-      if (st.kind === "tool_call" && st.status === "running") {
-        st.status = aiMsg.status === "error" ? "fail" : "done";
-      }
-    }
-    state.isStreaming = false;
-    state.abortController = null;
-    syncComposerState();
-    updateMessageElementInPlace(aiMsg);
-    saveSessions();
-    renderSessionList();
-    // 任务结束后刷新右侧画廊和剪辑计划
-    fetchOutputs();
-    fetchPlans();
-  }
-}
-
-function parseSseFrame(frame) {
-  let eventName = "message";
-  const dataLines = [];
-  for (const line of frame.split(/\r?\n/)) {
-    if (line.startsWith("event:")) {
-      eventName = line.slice(6).trim();
-    } else if (line.startsWith("data:")) {
-      dataLines.push(line.slice(5).trim());
-    }
-  }
-  if (dataLines.length === 0) return null;
-  const rawData = dataLines.join("\n");
-  try {
-    return { event: eventName, data: JSON.parse(rawData) };
-  } catch {
-    return { event: eventName, data: { text: rawData } };
-  }
-}
-
-let _draftRafId = null;
-
-function setTraceHeaderStatus(msg) {
-  const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
-  if (!existing) return;
-  const traceTitle = existing.querySelector(".trace-title");
-  const stepsCount = existing.querySelector(".trace-steps-count");
-  if (traceTitle && msg.liveStatus) traceTitle.textContent = msg.liveStatus;
-  if (stepsCount) stepsCount.textContent = `${msg.traces.length} 步`;
-}
-
-function updateLiveThinkingBox(msg) {
-  const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
-  if (!existing) return;
-  const liveBox = existing.querySelector(".trace-live-stream");
-  const traceBody = existing.querySelector(".trace-body");
-  if (!liveBox) return;
-
-  if (!msg.liveThinking || !msg.liveThinking.text) {
-    liveBox.classList.add("hidden");
-    const txtEl = liveBox.querySelector(".trace-live-text");
-    if (txtEl) txtEl.textContent = "";
-    return;
-  }
-
-  liveBox.classList.remove("hidden");
-  const chip = liveBox.querySelector(".actor-chip");
-  const tag = liveBox.querySelector(".trace-live-tag");
-  const txtEl = liveBox.querySelector(".trace-live-text");
-  const actor = msg.liveThinking.actor || "coordinator";
-  if (chip) {
-    chip.className = `actor-chip ${actor}`;
-    chip.textContent = msg.liveThinking.actor_label || ACTOR_LABELS[actor] || "🤖 智能体";
-  }
-  if (tag) {
-    tag.textContent = msg.liveThinking.kind === "reasoning" ? "🧠 实时深度思考" : "✍️ 实时生成中";
-  }
-  if (txtEl) {
-    txtEl.textContent = msg.liveThinking.text;
-    txtEl.scrollTop = txtEl.scrollHeight;
-  }
-  if (traceBody) traceBody.scrollTop = traceBody.scrollHeight;
-}
-
-function scheduleLiveDraftRender(msg) {
-  if (_draftRafId) return;
-  _draftRafId = requestAnimationFrame(() => {
-    _draftRafId = null;
-    const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
-    if (!existing) return;
-    const mdDiv = existing.querySelector(".assistant-markdown");
-    if (!mdDiv) return;
-    if (msg.content) return;
-    if (!msg.liveDraft) {
-      mdDiv.classList.add("hidden");
-      mdDiv.classList.remove("is-streaming");
-      mdDiv.innerHTML = "";
+    if (event.key === "Escape") {
+      if (pickerVisible) closePicker(true);
+      else if (state.sidebarOverlay || state.panel.open) dismissOverlay();
+      else if (!$("sessionSearch").hidden) toggleSearch();
       return;
     }
-    mdDiv.classList.remove("hidden");
-    mdDiv.classList.add("is-streaming");
-    mdDiv.innerHTML = renderMarkdown(msg.liveDraft);
-    scrollToBottom(false);
-  });
-}
-
-function clearLiveDraftImmediately(msg) {
-  msg.liveDraft = "";
-  const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
-  if (!existing) return;
-  const mdDiv = existing.querySelector(".assistant-markdown");
-  if (mdDiv && !msg.content) {
-    mdDiv.classList.add("hidden");
-    mdDiv.classList.remove("is-streaming");
-    mdDiv.innerHTML = "";
-  }
-}
-
-function appendTraceStepInPlace(msg, step) {
-  const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
-  if (!existing) {
-    updateMessageElementInPlace(msg);
-    return;
-  }
-  const listEl = existing.querySelector(".trace-steps-list");
-  const traceBody = existing.querySelector(".trace-body");
-  if (!listEl) {
-    updateMessageElementInPlace(msg);
-    return;
-  }
-  setTraceHeaderStatus(msg);
-  listEl.insertAdjacentHTML("beforeend", buildTraceStepHtml(step));
-  if (traceBody) traceBody.scrollTop = traceBody.scrollHeight;
-  scrollToBottom(false);
-}
-
-function updateRunningToolStepInPlace(msg, step) {
-  const existing = dom.chatContainer.querySelector(`[data-msg-id="${CSS.escape(msg.id)}"]`);
-  if (!existing || !step.tool_call_id) {
-    updateMessageElementInPlace(msg);
-    return;
-  }
-  const stepEl = existing.querySelector(
-    `.trace-step[data-tool-call-id="${CSS.escape(step.tool_call_id)}"]`
-  );
-  if (!stepEl) {
-    updateMessageElementInPlace(msg);
-    return;
-  }
-  stepEl.outerHTML = buildTraceStepHtml(step);
-  setTraceHeaderStatus(msg);
-  const traceBody = existing.querySelector(".trace-body");
-  if (traceBody) traceBody.scrollTop = traceBody.scrollHeight;
-}
-
-function handleSseEvent(aiMsg, eventName, data) {
-  switch (eventName) {
-    case "status": {
-      if (data.log_file) aiMsg.logFile = data.log_file;
-      aiMsg.liveStatus = data.message || "处理中...";
-      const step = { kind: "status", text: aiMsg.liveStatus };
-      aiMsg.traces.push(step);
-      appendTraceStepInPlace(aiMsg, step);
-      break;
+    if (event.target === $("prompt") && event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      void send();
     }
+  });
+  window.addEventListener("pagehide", save);
+}
 
-    case "token_delta": {
-      const actor = data.actor || "coordinator";
-      const actorLabel = data.actor_label || ACTOR_LABELS[actor] || "🤖 智能体";
-      const kind = data.kind || "text";
-      const delta = data.delta || "";
-      if (!delta) break;
-
-      if (actor === "coordinator" && kind === "text") {
-        // 主导演正文：直接在主回复区打字机式流式输出
-        if (aiMsg.liveThinking) {
-          aiMsg.liveThinking = null;
-          updateLiveThinkingBox(aiMsg);
-        }
-        aiMsg.liveStatus = `${actorLabel} 正在生成回复...`;
-        setTraceHeaderStatus(aiMsg);
-        aiMsg.liveDraft = (aiMsg.liveDraft || "") + delta;
-        scheduleLiveDraftRender(aiMsg);
-      } else {
-        // 深度思考推理链 或 子智能体实时文本：在协作卡片内的实时区逐字滚动
-        if (
-          !aiMsg.liveThinking ||
-          aiMsg.liveThinking.actor !== actor ||
-          aiMsg.liveThinking.kind !== kind
-        ) {
-          aiMsg.liveThinking = { actor, actor_label: actorLabel, kind, text: "" };
-        }
-        aiMsg.liveThinking.text += delta;
-        // 避免单轮超长思考拖慢渲染，仅展示最新 1600 字预览（完整内容仍保留在后端日志）
-        if (aiMsg.liveThinking.text.length > 1600) {
-          aiMsg.liveThinking.text = "…" + aiMsg.liveThinking.text.slice(-1500);
-        }
-        aiMsg.liveStatus =
-          kind === "reasoning"
-            ? `${actorLabel} 正在深度思考中...`
-            : `${actorLabel} 正在整理分析...`;
-        setTraceHeaderStatus(aiMsg);
-        updateLiveThinkingBox(aiMsg);
+async function restoreInterruptedRuns() {
+  const interrupted = state.active.messages.filter(message => message.status === "interrupted" && message.runId);
+  await Promise.all(interrupted.map(async message => {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      let data;
+      try {
+        data = await jsonRequest(runPath({ message }), { signal: AbortSignal.timeout(3000) });
+      } catch {
+        return;
       }
-      break;
-    }
-
-    case "tool_preparing": {
-      const label = data.actor_label || ACTOR_LABELS[data.actor] || "🤖 智能体";
-      aiMsg.liveStatus = `${label} 正在准备调用 ${data.tool_name}...`;
-      setTraceHeaderStatus(aiMsg);
-      break;
-    }
-
-    case "actor_text": {
-      // 该轮已落定为中间协作步骤：清空主区草稿与实时思考区
-      if (data.actor === "coordinator") {
-        clearLiveDraftImmediately(aiMsg);
+      if (["cancelled", "completed", "error", "aborted_by_guard"].includes(data.status)) {
+        applyRunStatus(message, data);
+        const view = views.get(message.id);
+        if (view) updateTurn(view);
+        saveSoon();
+        return;
       }
-      aiMsg.liveThinking = null;
-      updateLiveThinkingBox(aiMsg);
-
-      aiMsg.liveStatus = `${data.actor_label || "智能体"} 正在推进下一步...`;
-      const step = {
-        kind: "actor_text",
-        actor: data.actor,
-        actor_label: data.actor_label,
-        text: data.text,
-      };
-      aiMsg.traces.push(step);
-      appendTraceStepInPlace(aiMsg, step);
-      break;
+      await new Promise(resolve => setTimeout(resolve, 1000));
     }
-
-    case "tool_call": {
-      if (data.actor === "coordinator") {
-        clearLiveDraftImmediately(aiMsg);
-      }
-      aiMsg.liveThinking = null;
-      updateLiveThinkingBox(aiMsg);
-
-      const step = {
-        kind: "tool_call",
-        tool_call_id: data.tool_call_id || "",
-        actor: data.actor,
-        actor_label: data.actor_label,
-        tool_name: data.tool_name,
-        args: data.args,
-        status: "running",
-        duration_sec: null,
-        result_preview: "",
-      };
-      aiMsg.traces.push(step);
-
-      const runningCount = aiMsg.traces.filter(
-        (s) => s.kind === "tool_call" && s.status === "running"
-      ).length;
-      aiMsg.liveStatus =
-        runningCount > 1
-          ? `${data.actor_label || "智能体"} 正在并行执行 ${runningCount} 个工具 (${data.tool_name})...`
-          : `${data.actor_label || "智能体"} 正在执行 ${data.tool_name}...`;
-      appendTraceStepInPlace(aiMsg, step);
-      break;
-    }
-
-    case "tool_result": {
-      // 按 tool_call_id 精准配对并就地把 ⏳ 执行中 翻成 ✓ OK (耗时)
-      const matched = data.tool_call_id
-        ? aiMsg.traces.find(
-            (s) => s.kind === "tool_call" && s.tool_call_id === data.tool_call_id
-          )
-        : null;
-
-      if (matched) {
-        matched.status =
-          data.ok === true ? "ok" : data.ok === false ? "fail" : "done";
-        matched.duration_sec = data.duration_sec ?? null;
-        matched.result_preview = data.preview || "";
-
-        const remaining = aiMsg.traces.filter(
-          (s) => s.kind === "tool_call" && s.status === "running"
-        ).length;
-        aiMsg.liveStatus =
-          remaining > 0
-            ? `还有 ${remaining} 个工具正在执行中...`
-            : `${data.actor_label || "智能体"} 已收到 ${data.tool_name} 结果，继续分析中...`;
-        updateRunningToolStepInPlace(aiMsg, matched);
-      } else {
-        const step = {
-          kind: "tool_result",
-          actor: data.actor,
-          actor_label: data.actor_label,
-          tool_name: data.tool_name,
-          ok: data.ok,
-          duration_sec: data.duration_sec ?? null,
-          preview: data.preview,
-        };
-        aiMsg.traces.push(step);
-        appendTraceStepInPlace(aiMsg, step);
-      }
-      break;
-    }
-
-    case "media_created":
-      aiMsg.media.push({ ...data, ts: Date.now() });
-      updateMessageElementInPlace(aiMsg);
-      fetchOutputs();
-      break;
-
-    case "plan_updated":
-      fetchPlans();
-      break;
-
-    case "final_answer":
-      aiMsg.liveDraft = "";
-      aiMsg.liveThinking = null;
-      aiMsg.content = data.text || aiMsg.content;
-      updateMessageElementInPlace(aiMsg);
-      break;
-
-    case "error":
-      aiMsg.liveDraft = "";
-      aiMsg.liveThinking = null;
-      aiMsg.status = "error";
-      aiMsg.traces.push({ kind: "error", text: data.message || "后端执行异常" });
-      if (!aiMsg.content) aiMsg.content = `**执行报错**：${data.message || "未知错误"}`;
-      updateMessageElementInPlace(aiMsg);
-      break;
-
-    case "done":
-      if (data.log_file) aiMsg.logFile = data.log_file;
-      aiMsg.liveDraft = "";
-      aiMsg.liveThinking = null;
-      if (aiMsg.status === "streaming") {
-        aiMsg.status = "done";
-        aiMsg.traceOpen = false; // 完成后自动折起思考面板，突出最终汇报与播放器
-      }
-      if (data.elapsed_sec != null) aiMsg.elapsedSec = data.elapsed_sec;
-      updateMessageElementInPlace(aiMsg);
-      break;
-
-    default:
-      break;
-  }
+  }));
 }
 
-function syncComposerState() {
-  dom.btnSend.disabled = state.isStreaming;
-  dom.btnStop.classList.toggle("hidden", !state.isStreaming);
-  dom.promptInput.disabled = state.isStreaming;
-}
-
-// =========================================================
-// 弹窗：媒体预览 & 剪辑计划检视
-// =========================================================
-function openMediaModal(item) {
-  const isGif = item.media_type === "gif";
-  const src = resolveUrl(item.url) + `?t=${Date.now()}`;
-  const dl = resolveUrl(item.download_url || `/api/download/${encodeURIComponent(item.filename)}`);
-
-  dom.mediaModalBadge.textContent = isGif ? "GIF" : "MP4";
-  dom.mediaModalBadge.style.background = isGif ? "var(--cyan)" : "var(--amber)";
-  dom.mediaModalTitle.textContent = item.filename;
-  dom.mediaModalDownload.href = dl;
-  dom.mediaModalDownload.setAttribute("download", item.filename);
-
-  dom.mediaModalBody.innerHTML = isGif
-    ? `<img src="${escapeHtml(src)}" alt="${escapeHtml(item.filename)}" />`
-    : `<video controls autoplay src="${escapeHtml(src)}"></video>`;
-
-  dom.mediaModal.classList.remove("hidden");
-}
-
-function closeMediaModal() {
-  dom.mediaModal.classList.add("hidden");
-  dom.mediaModalBody.innerHTML = ""; // 立即停止视频播放释放解码器
-}
-
-function openPlanModal(plan) {
-  state.activePlanModalData = plan;
-  state.activePlanView = "storyboard";
-  dom.planModalTitle.textContent = plan.title || plan.filename;
-  document.querySelectorAll("[data-plan-view]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.planView === "storyboard");
-  });
-  renderPlanModalBody();
-  dom.planModal.classList.remove("hidden");
-}
-
-function renderPlanModalBody() {
-  const plan = state.activePlanModalData;
-  if (!plan) return;
-  const content = plan.content;
-
-  if (state.activePlanView === "raw" || typeof content !== "object" || content === null) {
-    const formatted =
-      typeof content === "string" ? content : JSON.stringify(content, null, 2);
-    dom.planModalBody.innerHTML = `<pre class="raw-json-pre">${escapeHtml(formatted)}</pre>`;
-    return;
-  }
-
-  const segments = content.segments || content.clips || [];
-  const finalVideo = content.output?.final_video || content.final_output || "—";
-  const expectedDur =
-    content.assembly?.expected_duration_sec ?? content.expected_duration_sec ?? "—";
-  const transitionText =
-    typeof content.assembly?.transition === "string"
-      ? content.assembly.transition
-      : content.output?.transition
-      ? `${content.output.transition.effect || "fade"} (${content.output.transition.duration_sec ?? 0}s)`
-      : "—";
-
-  const summaryHtml = `
-    <div class="plan-summary-box">
-      <div>影片：<strong>${escapeHtml(content.movie || content.movie_name || "—")}</strong></div>
-      <div>目标成片：<strong>${escapeHtml(finalVideo)}</strong></div>
-      <div>预计时长：<strong>${escapeHtml(String(expectedDur))}s</strong></div>
-      <div>转场方式：<strong>${escapeHtml(transitionText)}</strong></div>
-    </div>`;
-
-  if (!Array.isArray(segments) || segments.length === 0) {
-    dom.planModalBody.innerHTML =
-      summaryHtml +
-      `<pre class="raw-json-pre">${escapeHtml(JSON.stringify(content, null, 2))}</pre>`;
-    return;
-  }
-
-  const cardsHtml = segments
-    .map((seg, i) => {
-      const idx = seg.index ?? i + 1;
-      const start = seg.start_sec ?? "?";
-      const end = seg.end_sec ?? "?";
-      const dur = seg.duration ?? seg.duration_sec ?? (typeof start === "number" && typeof end === "number" ? (end - start).toFixed(1) : "?");
-      return `
-      <div class="segment-card">
-        <div class="segment-top">
-          <span class="segment-index">#${escapeHtml(String(idx))} · ${escapeHtml(seg.scene || seg.scene_title || seg.temp_file || "片段")}</span>
-          <span class="segment-time">${escapeHtml(String(start))}s → ${escapeHtml(String(end))}s (${escapeHtml(String(dur))}s)</span>
-        </div>
-        ${seg.quote ? `<div class="segment-quote">「${escapeHtml(seg.quote)}」</div>` : ""}
-        ${seg.boundary_check ? `<div class="segment-note">边界核查：${escapeHtml(seg.boundary_check)}</div>` : ""}
-      </div>`;
-    })
-    .join("");
-
-  dom.planModalBody.innerHTML = `${summaryHtml}<div class="storyboard-list">${cardsHtml}</div>`;
-}
-
-function closePlanModal() {
-  dom.planModal.classList.add("hidden");
-  state.activePlanModalData = null;
-}
-
-// =========================================================
-// 交互绑定与初始化
-// =========================================================
-function autoResizeTextarea() {
-  dom.promptInput.style.height = "auto";
-  dom.promptInput.style.height = `${Math.min(dom.promptInput.scrollHeight, 160)}px`;
-}
-
-function bindEvents() {
-  dom.btnNewSession.addEventListener("click", () => createNewSession(true));
-  dom.btnToggleLeft.addEventListener("click", () => dom.sidebarLeft.classList.toggle("collapsed"));
-  dom.btnToggleRight.addEventListener("click", () => dom.sidebarRight.classList.toggle("collapsed"));
-
-  dom.btnRefreshMovies.addEventListener("click", fetchMovies);
-  dom.btnRefreshInspector.addEventListener("click", () => {
-    fetchOutputs();
-    fetchPlans();
-  });
-
-  // 右侧 Tab 切换
-  document.querySelectorAll(".inspector-tabs .tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.tab;
-      document.querySelectorAll(".inspector-tabs .tab-btn").forEach((b) =>
-        b.classList.toggle("active", b.dataset.tab === target)
-      );
-      document.getElementById("paneOutputs").classList.toggle("active", target === "outputs");
-      document.getElementById("panePlans").classList.toggle("active", target === "plans");
-    });
-  });
-
-  // 画廊筛选
-  dom.outputFilters.querySelectorAll(".filter-pill").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.outputFilter = btn.dataset.filter;
-      dom.outputFilters.querySelectorAll(".filter-pill").forEach((b) =>
-        b.classList.toggle("active", b.dataset.filter === state.outputFilter)
-      );
-      renderGallery();
-    });
-  });
-
-  // 输入框与发送
-  dom.promptInput.addEventListener("input", autoResizeTextarea);
-  dom.promptInput.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
-      ev.preventDefault();
-      sendMessage();
-    }
-  });
-  dom.btnSend.addEventListener("click", sendMessage);
-  dom.btnStop.addEventListener("click", () => state.abortController?.abort());
-
-  // 弹窗关闭与切换
-  dom.btnCloseMediaModal.addEventListener("click", closeMediaModal);
-  dom.mediaModal.addEventListener("click", (ev) => {
-    if (ev.target === dom.mediaModal) closeMediaModal();
-  });
-
-  dom.btnClosePlanModal.addEventListener("click", closePlanModal);
-  dom.planModal.addEventListener("click", (ev) => {
-    if (ev.target === dom.planModal) closePlanModal();
-  });
-
-  document.querySelectorAll("[data-plan-view]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.activePlanView = btn.dataset.planView;
-      document.querySelectorAll("[data-plan-view]").forEach((b) =>
-        b.classList.toggle("active", b.dataset.planView === state.activePlanView)
-      );
-      renderPlanModalBody();
-    });
-  });
-
-  window.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") {
-      closeMediaModal();
-      closePlanModal();
-    }
-  });
-}
-
-async function init() {
-  loadSessions();
-  bindEvents();
-  renderSessionList();
-  renderChat();
-  await refreshAllWorkspaceData();
-}
-
-init();
+initIcons();
+applyPreferences();
+renderWelcome();
+bind();
+selectSession(state.sessions.find(session => session.id === activeSaved) ||
+  state.sessions.find(session => session.messages.length) || newSession());
+void connect();
+void restoreInterruptedRuns();

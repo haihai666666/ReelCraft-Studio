@@ -389,6 +389,9 @@ def plan_dialogue(
             break
 
     if best is None:
-        raise NoDialoguePlan("当前搜索范围内没有满足节拍、时长和句数的方案")
+        hint = "当前搜索范围内没有满足节拍、时长和句数的方案"
+        if len(cfg.beats) > 4:
+            hint += "（传入的 beats 过多会严格要求按顺序全部命中，请精简至 2~4 个或传空列表 [] 重试）"
+        raise NoDialoguePlan(hint)
 
     return best

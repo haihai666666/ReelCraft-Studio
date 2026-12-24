@@ -3,10 +3,13 @@
 import json
 import math
 import sqlite3
+import uuid
+from collections import OrderedDict
 from contextlib import closing
 from dataclasses import replace
 from functools import lru_cache
 from statistics import median
+from threading import Lock
 from typing import Literal
 
 from langchain_core.tools import tool
@@ -33,6 +36,48 @@ PROFILE = AnnotationConfig(
     model="deepseek-ai/DeepSeek-V3",
 )
 
+_DRAFT_LOCK = Lock()
+_DRAFTS: OrderedDict[str, dict] = OrderedDict()
+_MAX_DRAFTS = 64
+
+
+def store_dialogue_draft(payload: dict) -> str:
+    """缓存自动编排草稿，供 save_mashup_plan 通过 draft_id 直接落盘，避免 LLM 手抄几十条 JSON。"""
+    draft_id = f"draft_{uuid.uuid4().hex[:8]}"
+    with _DRAFT_LOCK:
+        _DRAFTS[draft_id] = payload
+        while len(_DRAFTS) > _MAX_DRAFTS:
+            _DRAFTS.popitem(last=False)
+    return draft_id
+
+
+def get_dialogue_draft(draft_id: str) -> dict | None:
+    """读取缓存的自动编排草稿。"""
+    with _DRAFT_LOCK:
+        data = _DRAFTS.get((draft_id or "").strip())
+        return dict(data) if data is not None else None
+
+
+def _rejected_cut_uids() -> frozenset[str]:
+    """懒加载已持久化的原音轨复核失败 UID（不触发 faster-whisper 权重加载）。"""
+    cache_path = INDEX_DIR / "cut_review_cache.sqlite"
+    if not cache_path.exists():
+        return frozenset()
+    try:
+        uri = cache_path.as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as db:
+            rows = db.execute(
+                """
+                SELECT DISTINCT line_uid
+                FROM cut_review_cache
+                WHERE cache_version = 1 AND status = 'needs_review'
+                  AND line_uid != '' AND line_uid NOT LIKE '%..%'
+                """
+            ).fetchall()
+            return frozenset(r[0] for r in rows)
+    except sqlite3.Error:
+        return frozenset()
+
 
 def _stamp(source):
     """获取当前数据文件的修改时间，用于判断缓存是否失效。"""
@@ -54,15 +99,18 @@ def _load(source, stamp):
     return build_index(lines, use_vectors=bool(lines))
 
 
-def _run(source: PlanningSource, cfg, action, exclude_uids=None):
+def _run(source: PlanningSource, cfg, action, exclude_uids=None, keep_uids=()):
     """统一处理索引获取、素材筛选、去重和工具异常。"""
     selected: Source = "formal" if source == "auto" else source
     fallback_reason = None
     try:
+        rejected_uids = _rejected_cut_uids() - set(keep_uids or ())
         base = _load(selected, _stamp(selected))
         if source == "auto":
             formal_movies = {
-                line.movie_name for line in base.by_uid.values() if _usable(line, cfg)
+                line.movie_name
+                for line in base.by_uid.values()
+                if _usable(line, cfg) and line.uid not in rejected_uids
             }
             if len(formal_movies) < 2:
                 fallback_reason = "当前范围内正式库没有至少两部电影的可用标注，已改用实验样本"
@@ -90,6 +138,7 @@ def _run(source: PlanningSource, cfg, action, exclude_uids=None):
             line
             for line in bank.values()
             if _usable(line, cfg)
+            and line.uid not in rejected_uids
             and line_key(line.movie_name, line.text) not in blocked
         ]
 
@@ -137,14 +186,20 @@ def validate_dialogue_rows(
     row_map: dict[str, tuple],
     verified: set[str],
 ) -> list[str]:
-    """保存前核对所有台词的来源与原文，并重新检查单句的完整性。"""
+    """保存前核对所有台词的来源与原文，并重新检查单句的完整性与历史音轨复核状态。"""
     bank = _load(source, _stamp(source)).by_uid
     if not bank:
         raise ValueError("当前数据源没有匹配标注，请检查模型、版本和标注进度")
     cfg = PlanConfig(verified_uids=tuple(verified))
+    rejected = _rejected_cut_uids()
     errors = []
 
     for idx, uids, _ in expanded_ranges:
+        if len(uids) == 1 and uids[0] in rejected:
+            errors.append(
+                f"第 {idx + 1} 段 {uids[0]} 已在原片音轨复核中判定为不可靠对齐，禁止继续使用，请更换其他台词"
+            )
+            continue
         for uid in uids:
             line = bank.get(uid)
             if line is None:
@@ -265,7 +320,7 @@ def search_dialogue_replies(
     excluded = set(used_uids or ()) - {source_uid}
     cfg = PlanConfig(movies=tuple(movies or ()))
 
-    return _run(source, cfg, search, excluded)
+    return _run(source, cfg, search, excluded, keep_uids=(source_uid,))
 
 
 @tool
@@ -322,7 +377,7 @@ def search_dialogue_bridges(
     excluded = set(used_uids or ()) - {start_uid, end_uid}
     cfg = PlanConfig(movies=tuple(movies or ()))
 
-    return _run(source, cfg, search, excluded)
+    return _run(source, cfg, search, excluded, keep_uids=(start_uid, end_uid))
 
 
 def _plan_for_duration(
@@ -387,22 +442,22 @@ def generate_dialogue_plan(
     pad_before: float = 0.12,
     pad_after: float = 0.18,
 ) -> str:
-    """自动编排一整段跨电影对白，返回剧本预览，暂不保存。
+    """自动编排一整段跨电影对白，返回剧本预览与 draft_id，暂不保存。
 
     source 默认 auto，优先用正式标注。当前范围没有足够的可用正式标注时切换到实验样本。
     source 显式指定 sample 或 formal 时只使用对应数据源。返回的 source 是实际使用的数据源。
-    beats 可使用身份、来意、去向、原因、找谁、冲突、接龙、反转。
-    beats 传空列表表示自由编排。
+    beats 可使用身份、来意、去向、原因、找谁、冲突、接龙、反转。建议省略、传空列表 []，或只传 2~4 个核心节拍；切勿一次传满 8 个节拍以免过约束搜空。
     min_sec 和 max_sec 控制目标总时长。
     单个预计切片含安全缓冲须在 0.3～8.5 秒内。
     min_lines 和 max_lines 控制台词数量。仅在用户要求限制句数时设置 max_lines，省略时按时长和素材自动估算。
-    movies 限制电影取材范围，keywords 表示关键词偏好。
+    movies 限制电影取材范围。
+    keywords 仅填电影台词原文里可能实际出现的具体词（如 "女人"、"本事"），切勿填 "搞笑"、"幽默"、"无厘头" 等风格标签。
     start_uid 和 end_uid 可指定真实开场和结尾。
     exclude_uids 用于排除不满意或已经使用的素材。
     verified_uids 仅填写已经核实原片切点的 UID。
     width 控制束搜索宽度，通常省略即可。搜索不到时，工具会自动扩大未指定的搜索参数，保留目标时长和节拍。
     boundary_review 为需要检查切点的台词列表。
-    审稿后将 save_args 中的字段作为顶层参数传给 save_mashup_plan，保留 dialogue_source。
+    审稿后直接将返回的 draft_id 传给 save_mashup_plan 保存，无需手抄 items（如需微调可附带 replacements 或 remove_uids）。
     """
 
     default = PlanConfig().beats
@@ -427,25 +482,39 @@ def generate_dialogue_plan(
 
     def generate(pool, actual_source):
         plan = _plan_for_duration(pool, cfg, max_lines, width)
+        save_payload = {
+            "items": plan.items,
+            "dialogue_source": actual_source,
+            "target_min_sec": min_sec,
+            "target_max_sec": max_sec,
+            "pad_before": pad_before,
+            "pad_after": pad_after,
+            "verified_uids": [
+                c.line.uid for c in plan.steps if c.line.uid in cfg.verified_uids
+            ],
+        }
+        draft_id = store_dialogue_draft(save_payload)
 
         return {
             "saved": False,
+            "draft_id": draft_id,
             "clip_count": len(plan.steps),
             "expected_duration_sec": plan.expected_sec,
             "estimated_cut_sec": plan.cut_sec,
-            "preview": [_row(c.line) for c in plan.steps],
+            "preview": [
+                {
+                    "index": idx + 1,
+                    **_row(c.line),
+                    "reply_to": c.reasons[0],
+                }
+                for idx, c in enumerate(plan.steps)
+            ],
             "boundary_review": _boundary_review(plan),
-            "save_args": {
-                "items": plan.items,
-                "dialogue_source": actual_source,
-                "target_min_sec": min_sec,
-                "target_max_sec": max_sec,
-                "pad_before": pad_before,
-                "pad_after": pad_after,
-                "verified_uids": [
-                    c.line.uid for c in plan.steps if c.line.uid in cfg.verified_uids
-                ],
-            },
+            "save_hint": (
+                f"确认剧本后直接调用 save_mashup_plan(draft_id='{draft_id}', plan_filename=..., "
+                "title=..., output_filename=..., bgm_name=...) 保存，无需手抄 items；"
+                "如需局部替换可同时传 replacements 或 remove_uids。"
+            ),
         }
 
     return _run(source, cfg, generate, exclude_uids)

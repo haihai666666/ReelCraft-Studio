@@ -14,6 +14,7 @@ from typing import Annotated
 
 from langchain_core.tools import InjectedToolArg, tool
 
+from movie_editor_agent.render_run import publish_media, run_media
 from movie_editor_agent.config import (
     BGM_DATA_DIR,
     OUTPUT_DIR,
@@ -49,7 +50,7 @@ def _run_ffprobe(video_path: Path) -> dict:
         "-show_streams",
         str(video_path),
     ]
-    proc = subprocess.run(
+    proc = run_media(
         cmd,
         capture_output=True,
         text=True,
@@ -220,53 +221,58 @@ def cut_video_clip(
     out_path = _safe_output_path(
         output_filename, f"clip_{int(start_sec)}_{int(end_sec)}", ".mp4"
     )
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-ss",
-        f"{start_sec:.3f}",
-        "-i",
-        str(video_path),
-        "-t",
-        f"{clip_duration:.3f}",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "23",
-        "-c:a",
-        "aac",
-        "-movflags",
-        "+faststart",
-        str(out_path),
-    ]
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-        )
-    except subprocess.TimeoutExpired:
-        return json.dumps(
-            {"ok": False, "error": "FFmpeg 裁剪超时（>120秒）。"}, ensure_ascii=False
-        )
+    with tempfile.TemporaryDirectory(dir=out_path.parent, prefix=".render-") as stage_dir:
+        staged = Path(stage_dir) / out_path.name
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{start_sec:.3f}",
+            "-i",
+            str(video_path),
+            "-t",
+            f"{clip_duration:.3f}",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            str(staged),
+        ]
 
-    if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
-        return json.dumps(
-            {
-                "ok": False,
-                "error": "FFmpeg 裁剪失败",
-                "stderr_tail": proc.stderr[-600:],
-            },
-            ensure_ascii=False,
-        )
+        try:
+            proc = run_media(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            return json.dumps(
+                {"ok": False, "error": "FFmpeg 裁剪超时（>120秒）。"}, ensure_ascii=False
+            )
 
-    actual_dur = round(_probe_summary(out_path)["duration_sec"], 2)
+        if proc.returncode != 0 or not staged.exists() or staged.stat().st_size == 0:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "FFmpeg 裁剪失败",
+                    "stderr_tail": proc.stderr[-600:],
+                },
+                ensure_ascii=False,
+            )
+
+        actual_dur = round(_probe_summary(staged)["duration_sec"], 2)
+        publish_media(staged, out_path)
+
     return json.dumps(
         {
             "ok": True,
@@ -386,53 +392,58 @@ def concat_video_clips(
             prev_v, prev_a = next_v, next_a
 
     out_path = _safe_output_path(output_filename, "montage", ".mp4")
-    cmd.extend(
-        [
-            "-filter_complex",
-            ";".join(filter_parts),
-            "-map",
-            "[outv]",
-            "-map",
-            "[outa]",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "23",
-            "-c:a",
-            "aac",
-            "-movflags",
-            "+faststart",
-            str(out_path),
-        ]
-    )
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=240,
-        )
-    except subprocess.TimeoutExpired:
-        return json.dumps(
-            {"ok": False, "error": "FFmpeg 拼接超时（>240秒）。"}, ensure_ascii=False
+    with tempfile.TemporaryDirectory(dir=out_path.parent, prefix=".render-") as stage_dir:
+        staged = Path(stage_dir) / out_path.name
+        cmd.extend(
+            [
+                "-filter_complex",
+                ";".join(filter_parts),
+                "-map",
+                "[outv]",
+                "-map",
+                "[outa]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "23",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                str(staged),
+            ]
         )
 
-    if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
-        return json.dumps(
-            {
-                "ok": False,
-                "error": "FFmpeg 拼接失败",
-                "stderr_tail": proc.stderr[-800:],
-            },
-            ensure_ascii=False,
-        )
+        try:
+            proc = run_media(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=240,
+            )
+        except subprocess.TimeoutExpired:
+            return json.dumps(
+                {"ok": False, "error": "FFmpeg 拼接超时（>240秒）。"}, ensure_ascii=False
+            )
 
-    actual_dur = round(_probe_summary(out_path)["duration_sec"], 2)
+        if proc.returncode != 0 or not staged.exists() or staged.stat().st_size == 0:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "FFmpeg 拼接失败",
+                    "stderr_tail": proc.stderr[-800:],
+                },
+                ensure_ascii=False,
+            )
+
+        actual_dur = round(_probe_summary(staged)["duration_sec"], 2)
+        publish_media(staged, out_path)
+
     return json.dumps(
         {
             "ok": True,
@@ -502,47 +513,50 @@ def export_gif(
     safe_fps = max(5, min(20, int(fps)))
     out_path = _safe_output_path(output_filename, f"gif_{int(start_sec)}", ".gif")
 
-    vf = f"fps={safe_fps},scale={safe_w}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-ss",
-        f"{start_sec:.3f}",
-        "-t",
-        f"{dur:.3f}",  # ← 移到 -i 之前：输入端读满 6 秒立刻发 EOF
-        "-i",
-        str(video_path),
-        "-an",  # ← GIF 无声音，跳过音轨解码提速
-        "-vf",
-        vf,
-        "-loop",
-        "0",
-        str(out_path),
-    ]
+    with tempfile.TemporaryDirectory(dir=out_path.parent, prefix=".render-") as stage_dir:
+        staged = Path(stage_dir) / out_path.name
+        vf = f"fps={safe_fps},scale={safe_w}:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-ss",
+            f"{start_sec:.3f}",
+            "-t",
+            f"{dur:.3f}",  # ← 移到 -i 之前：输入端读满 6 秒立刻发 EOF
+            "-i",
+            str(video_path),
+            "-an",  # ← GIF 无声音，跳过音轨解码提速
+            "-vf",
+            vf,
+            "-loop",
+            "0",
+            str(staged),
+        ]
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-        )
-    except subprocess.TimeoutExpired:
-        return json.dumps(
-            {"ok": False, "error": "FFmpeg 动图导出超时。"}, ensure_ascii=False
-        )
+        try:
+            proc = run_media(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            return json.dumps(
+                {"ok": False, "error": "FFmpeg 动图导出超时。"}, ensure_ascii=False
+            )
 
-    if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
-        return json.dumps(
-            {
-                "ok": False,
-                "error": "FFmpeg 动图导出失败",
-                "stderr_tail": proc.stderr[-600:],
-            },
-            ensure_ascii=False,
-        )
+        if proc.returncode != 0 or not staged.exists() or staged.stat().st_size == 0:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": "FFmpeg 动图导出失败",
+                    "stderr_tail": proc.stderr[-600:],
+                },
+                ensure_ascii=False,
+            )
+        publish_media(staged, out_path)
 
     return json.dumps(
         {
@@ -688,7 +702,7 @@ def _mix_bgm_into_video(
     )
 
     try:
-        proc = subprocess.run(
+        proc = run_media(
             cmd,
             capture_output=True,
             text=True,
@@ -739,6 +753,29 @@ def _check_dialogue_reuse(
                 seen[key] = idx
 
 
+def _load_raw_asr_map(clips: list[dict]) -> dict[str, str]:
+    """批量查询计划中单句 UID 对应的 raw_asr_text，供 cut_review 在 TXT 正字差异时回退参考。"""
+    index_path = INDEX_DIR / "movie_lines.sqlite"
+    uids = [
+        str(c.get("line_uid") or "").strip()
+        for c in clips
+        if isinstance(c, dict) and c.get("line_uid") and ".." not in str(c.get("line_uid"))
+    ]
+    if not uids or not index_path.is_file():
+        return {}
+    uri = index_path.as_uri() + "?mode=ro"
+    ph = ",".join("?" for _ in uids)
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as db:
+            rows = db.execute(
+                f"SELECT line_uid, raw_asr_text FROM movie_lines WHERE line_uid IN ({ph})",
+                uids,
+            ).fetchall()
+            return {r[0]: str(r[1] or "") for r in rows}
+    except sqlite3.Error:
+        return {}
+
+
 @tool
 def render_mashup_clips(
     clips: list[dict] | None = None,
@@ -773,6 +810,8 @@ def render_mashup_clips(
     """
     resolved_clips = clips
     review_dialogue = False
+    plan_source = None
+    resolved_plan_name = ""
     eff_bgm_name = (bgm_name or "").strip()
     eff_bgm_start = float(bgm_start_sec)
     eff_bgm_vol = float(bgm_volume)
@@ -796,8 +835,10 @@ def render_mashup_clips(
                 {"ok": False, "error": f"解析计划文件失败: {e}"},
                 ensure_ascii=False,
             )
+        resolved_plan_name = plan_path.name
         resolved_clips = plan_data.get("clips") or plan_data.get("segments")
-        review_dialogue = plan_data.get("dialogue_source") in ("sample", "formal")
+        plan_source = plan_data.get("dialogue_source")
+        review_dialogue = plan_source in ("sample", "formal")
         assembly = plan_data.get("assembly") or {}
         if isinstance(assembly, dict):
             if "pad_before" in assembly and pad_before == 0.12:
@@ -853,6 +894,7 @@ def render_mashup_clips(
     validated: list[tuple[str, Path, float, float]] = []
     duration_cache: dict[str, float] = {}
     cut_audit: list[dict] = []
+    raw_asr_map = _load_raw_asr_map(clips) if review_dialogue else {}
     fps = 25
     if review_dialogue:
         from movie_editor_agent.tools.cut_review import PICTURE_FPS, picture_edges, review_cut
@@ -891,8 +933,17 @@ def render_mashup_clips(
             text = str(c.get("text") or "").strip()
             if not text:
                 return json.dumps({"ok": False, "error": f"第 {idx + 1} 段缺少待复核台词"}, ensure_ascii=False)
+            uid_str = str(c.get("line_uid") or "").strip()
             try:
-                review = review_cut(v_path, text, (s_sec, e_sec), (cut_start, cut_end), total_dur)
+                review = review_cut(
+                    v_path,
+                    text,
+                    (s_sec, e_sec),
+                    (cut_start, cut_end),
+                    total_dur,
+                    line_uid=uid_str,
+                    raw_asr_text=raw_asr_map.get(uid_str, ""),
+                )
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 return json.dumps(
                     {"ok": False, "error": f"第 {idx + 1} 段原音轨复核失败: {exc}",
@@ -907,7 +958,7 @@ def render_mashup_clips(
                 )
                 review = replace(review, start_sec=cut_start, end_sec=cut_end)
             cut_audit.append({
-                "index": idx + 1, "line_uid": c.get("line_uid"), "text": text,
+                "index": idx + 1, "line_uid": uid_str, "movie_name": m_name, "text": text,
                 "indexed_sec": [s_sec, e_sec], "initial_cut_sec": initial_cut,
                 **asdict(review),
             })
@@ -924,14 +975,44 @@ def render_mashup_clips(
         validated.append((m_name, v_path, cut_start, seg_dur))
 
     if review_dialogue:
-        pending = [
-            {k: item[k] for k in ("index", "line_uid", "reason")}
-            for item in cut_audit if item["status"] == "needs_review"
-        ]
+        pending = []
+        for item in cut_audit:
+            if item["status"] != "needs_review":
+                continue
+            pos = item["index"] - 1
+            prev_c = clips[pos - 1] if pos > 0 else None
+            next_c = clips[pos + 1] if pos + 1 < len(clips) else None
+            pending.append({
+                "index": item["index"],
+                "line_uid": item["line_uid"],
+                "movie_name": item["movie_name"],
+                "text": item["text"],
+                "heard_transcript": item["transcript"],
+                "reason": item["reason"],
+                "prev_uid": prev_c.get("line_uid") if isinstance(prev_c, dict) else None,
+                "prev_text": prev_c.get("text") if isinstance(prev_c, dict) else None,
+                "next_uid": next_c.get("line_uid") if isinstance(next_c, dict) else None,
+                "next_text": next_c.get("text") if isinstance(next_c, dict) else None,
+            })
         if pending and not comparison_preview:
+            used_uids = [
+                str(c.get("line_uid") or "").strip()
+                for c in clips
+                if isinstance(c, dict) and c.get("line_uid")
+            ]
             return json.dumps({
-                "ok": False, "error": "有对白尚未可靠对齐原音轨，未开始渲染。请复核或更换这些台词。",
-                "needs_cut_review": pending, "checked_clip_count": len(cut_audit),
+                "ok": False,
+                "error": "有对白在原片音轨上未通过切点对齐，未开始渲染。这些 UID 禁止原样保留，必须替换或绕开。",
+                "plan_filename": resolved_plan_name or None,
+                "dialogue_source": plan_source,
+                "used_uids": used_uids,
+                "needs_cut_review": pending,
+                "checked_clip_count": len(cut_audit),
+                "action_required": (
+                    "请由 script-researcher 直接用 prev_uid / next_uid 和 used_uids 调用 search_dialogue_bridges 或 "
+                    "search_dialogue_replies 为每个失败 UID 找到替换句（无需先读整份 JSON 文件），再用 "
+                    "save_mashup_plan(plan_filename=原计划名, base_plan_filename=原计划名, replacements=[...]) 原地替换并重渲染。"
+                ),
             }, ensure_ascii=False)
 
     try:
@@ -942,8 +1023,10 @@ def render_mashup_clips(
     out_path = _safe_output_path(output_filename, "mashup_dialogue", ".mp4")
 
     # 2. 在临时目录逐段标准化（满屏 16:9 + loudnorm 响度统一 + 20ms 防爆音）再无损硬切拼接
-    with tempfile.TemporaryDirectory() as tmp_dir:
+    with tempfile.TemporaryDirectory(dir=out_path.parent, prefix=".render-") as tmp_dir:
         tmp_path = Path(tmp_dir)
+        staged = tmp_path / "delivery" / out_path.name
+        staged.parent.mkdir()
         seg_files: list[Path] = []
 
         for idx, (m_name, v_path, cut_start, seg_dur) in enumerate(validated):
@@ -1016,7 +1099,7 @@ def render_mashup_clips(
             if near_ceiling:
                 cmd.extend(["-t", f"{seg_dur:.3f}"])
             cmd.append(str(seg_out))
-            proc = subprocess.run(
+            proc = run_media(
                 cmd,
                 capture_output=True,
                 text=True,
@@ -1062,7 +1145,7 @@ def render_mashup_clips(
             "\n".join(f"file '{p.name}'" for p in seg_files),
             encoding="utf-8",
         )
-        merge_target = (tmp_path / "merged_no_bgm.mp4") if bgm_path else out_path
+        merge_target = (tmp_path / "merged_no_bgm.mp4") if bgm_path else staged
         merge_cmd = [
             "ffmpeg",
             "-y",
@@ -1078,7 +1161,7 @@ def render_mashup_clips(
             "+faststart",
             str(merge_target),
         ]
-        proc = subprocess.run(
+        proc = run_media(
             merge_cmd,
             cwd=tmp_dir,
             capture_output=True,
@@ -1101,7 +1184,7 @@ def render_mashup_clips(
         if bgm_path:
             ok_mix, mix_err = _mix_bgm_into_video(
                 src_video=merge_target,
-                dst_video=out_path,
+                dst_video=staged,
                 bgm_path=bgm_path,
                 bgm_start_sec=eff_bgm_start,
                 bgm_volume=eff_bgm_vol,
@@ -1113,7 +1196,9 @@ def render_mashup_clips(
                     ensure_ascii=False,
                 )
 
-    actual_dur = round(_probe_summary(out_path)["duration_sec"], 2)
+        actual_dur = round(_probe_summary(staged)["duration_sec"], 2)
+        publish_media(staged, out_path)
+
     result_payload: dict = {
         "ok": True,
         "output_filename": out_path.name,

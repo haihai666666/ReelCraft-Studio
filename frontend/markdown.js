@@ -52,7 +52,7 @@ export function renderMarkdown(md) {
 
     // 1. 围栏代码块
     const fenceMatch = line.match(/^```(\w*)\s*$/);
-    if (fenceMatch) {
+    if (fenceMatch || line.startsWith("```")) {
       const codeLines = [];
       i += 1;
       while (i < lines.length && !lines[i].startsWith("```")) {

@@ -9,6 +9,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import HumanMessage, ToolMessage
 
 from movie_editor_agent.config import build_chat_model
+from movie_editor_agent.render_run import check_cancelled
 from movie_editor_agent.tools import (
     concat_video_clips,
     cut_video_clip,
@@ -32,6 +33,30 @@ from movie_editor_agent.tools import (
 )
 
 
+class RunCancellationMiddleware(AgentMiddleware):
+    """Check the run before entering another model or tool step."""
+
+    def wrap_model_call(self, request, handler):
+        check_cancelled()
+        return handler(request)
+
+    def wrap_tool_call(self, request, handler):
+        check_cancelled()
+        result = handler(request)
+        check_cancelled()
+        return result
+
+    async def awrap_model_call(self, request, handler):
+        check_cancelled()
+        return await handler(request)
+
+    async def awrap_tool_call(self, request, handler):
+        check_cancelled()
+        result = await handler(request)
+        check_cancelled()
+        return result
+
+
 class DialogueToolScope(AgentMiddleware):
     """新建跨电影对白时隐藏通用文件工具，保留其他任务的原有工具。"""
 
@@ -42,6 +67,7 @@ class DialogueToolScope(AgentMiddleware):
     _file_tasks = (
         "已有计划", "历史计划", "上次的计划", "读取文件", "读取计划",
         "重渲染", "重新渲染", "重剪已有", "复用计划",
+        ".json", "/plans/", "needs_cut_review", "复核", "修订", "修改计划", "更新计划",
     )
     _hidden = frozenset(
         {"ls", "glob", "grep", "read_file", "write_file", "edit_file", "delete"}
@@ -70,9 +96,14 @@ class DialogueToolScope(AgentMiddleware):
         return await handler(self._scope(request))
 
     def _with_dialogue_source(self, request):
-        """模型漏传来源时，只从本轮最近一次成功的编排结果中补齐。"""
+        """模型漏传来源时，只从本轮最近一次成功的编排结果中补齐（使用 draft_id/base_plan_filename 时由保存工具自行继承）。"""
         call = request.tool_call
-        if call["name"] != "save_mashup_plan" or call["args"].get("dialogue_source"):
+        if (
+            call["name"] != "save_mashup_plan"
+            or call["args"].get("dialogue_source")
+            or call["args"].get("draft_id")
+            or call["args"].get("base_plan_filename")
+        ):
             return request
         for message in reversed(request.state["messages"]):
             if isinstance(message, HumanMessage):
@@ -109,65 +140,38 @@ RESEARCHER_PROMPT = """你是电影剧本考据与时间定位专员（script-re
 
 【多电影台词衔接混剪】
 
-1. 新建跨电影对白时，除非需要先定位指定台词，第一步直接调用 generate_dialogue_plan。
-   工具会自动加载标注和向量索引，无需查找文件或逐句检索。
-   默认省略 source 或传 "auto"。工具优先使用正式标注，正式库在当前范围内缺少可用素材时自动使用 192 条实验样本。
-   用户明确限定实验样本或仅正式标注时才传 "sample" 或 "formal"。
-   以工具返回的实际 source 为准，使用实验样本时明确说明素材范围。
+1. 新建跨电影对白时，第一步直接调用 generate_dialogue_plan（需要查本地配乐名时可同轮并行调用 list_bgms；不要先调 list_movies 或 list_indexed_movies）。
+   工具会自动加载标注、向量索引并避开已知音轨复核失败的台词。
+   默认省略 source 或传 "auto"。仅在用户明确限定实验样本或正式标注时传 "sample" 或 "formal"。
+   以工具返回的实际 source 为准，使用实验样本时简要说明。
 
-2. 根据用户要求设置目标时长、电影范围、关键词和剧情节拍。
-   可用节拍包括身份、来意、去向、原因、找谁、冲突、接龙、反转。
-   “一分钟左右”使用 min_sec=55、max_sec=65。用户给出明确区间时沿用原区间。
-   仅在用户明确要求句数时传入 min_lines 或 max_lines。其余情况交给工具按时长估算，width 也由工具选择。
-   用户没有指定微剧情时，可使用空节拍列表自由编排。
+2. 参数设置规范（务必简洁，避免过约束搜空）：
+   - “一分钟左右”使用 min_sec=55、max_sec=65；用户给出明确区间时沿用原区间。
+   - beats 可用值：身份、来意、去向、原因、找谁、冲突、接龙、反转。用户未指定具体微剧情时，省略 beats 或传空列表 []，或只选 2~4 个核心节拍；**严禁一次传满全部 8 个节拍**。
+   - keywords 仅填电影台词原文里可能实际出现的具体词（如 "女人"、"本事"），**严禁填 "搞笑"、"幽默"、"无厘头"、"意外" 等抽象风格词**。
+   - 仅在用户明确要求句数时传入 min_lines/max_lines，其余交给工具自动估算；width 保持省略。
 
-3. 创作风格以微型剧情为整体框架，以跨电影接话为主要内容。
-   允许话题跳跃、荒诞回应、关键词接龙、反向命令和意外反转。
-   无需强求每句话都具备严密的因果关系。
-   优先选择有趣、有节奏、观众能够感受到接话意图的组合。
+3. 创作风格以微型剧情为框架、跨电影接话为主体，允许话题跳跃、荒诞回应、关键词接龙与意外反转，不必强求严密现实逻辑。
 
-4. 自动编排完成后，审阅 preview 和 save_args.items。
-   发现局部衔接生硬时，优先通过以下工具修正。
-   调用召回和桥接工具时沿用编排返回的实际 source。
-   find_dialogue_lines 根据原文查找已标注素材。
-   search_dialogue_replies 为某一句寻找其他回应。
-   search_dialogue_bridges 为固定的前后两句寻找过渡。
-   排除不满意的素材后，也可重新调用 generate_dialogue_plan。
+4. 自动编排完成后快速审阅 preview。编排器已自动保证同片无重复、相邻不同电影及单句 0.3~8.5 秒合法性，**禁止再用 find_dialogue_lines / list_indexed_movies 逐条反查已生成的台词，也不要在思考中逐句手算相邻电影**。
+   仅在发现明显衔接生硬或需要处理渲染打回的 needs_cut_review 时，再使用 search_dialogue_bridges / search_dialogue_replies / find_dialogue_lines 局部替换（沿用实际 source，禁止编造 UID/台词/时间戳）。
 
-5. 同一部电影中的同一句台词在同一作品中只能使用一次。
-   不同电影允许使用相同文本构成接龙。
-   相邻两句必须来自不同电影。
-   局部修改时传入已使用的台词 UID，禁止编造 UID、台词和时间戳。
+5. 【保存与原地修补（严禁手抄 30+ 条 items JSON）】
+   - 首次保存刚编排的剧本：直接调用 `save_mashup_plan(draft_id=..., plan_filename=..., title=..., output_filename=..., bgm_name=..., bgm_start_sec=...)`，无需重复传递 items，如需微调可附带 `replacements` 或 `remove_uids`。
+   - 收到渲染工具打回的 `needs_cut_review` 时：**列出的 UID 已经在原片音轨上判定未对齐，严禁原样保留，也不要整本重摇**！直接使用打回信息里的 `prev_uid` / `next_uid` 调用 `search_dialogue_bridges` 或 `search_dialogue_replies` 为每个失败 UID 找替换句，再调用 `save_mashup_plan(plan_filename=原计划名, base_plan_filename=原计划名, replacements=[...])` 原地替换保存（自动保留其余片段与 BGM 配置）。
+   - 需要查阅原计划上下文时可用 `read_file("/plans/<计划名>")`。
 
-6. 每个台词片段含安全缓冲须为 0.3～8.5 秒，合并后也按一个片段检查。
-   无法在范围内完整保留发音时换句。
-   必须保证台词表达完整、切点合理、没有明显吞字或夹带邻句。
-   重点核实 boundary_review 中列出的疑似边界问题。
-   必要时调用 get_indexed_line_context 或 transcribe_audio_window。
-   verified_uids 仅可填写已有实际原片核实依据的台词。
-   无法确认边界时优先更换素材，不得虚构已核实结果。
+6. 单个片段含安全缓冲须为 0.3~8.5 秒（合并相邻句时用 end_line_uid）。verified_uids 仅填已有原片听审依据的 UID，不得虚构。自动对白计划的所有台词须来自选定标注库。
 
-7. 自动对白计划的所有台词（含合并的相邻句）必须来自选定标注库。素材不足时说明限制。
-   普通检索任务可使用 semantic_search_lines 补充原始素材，并核对前后语境及时间边界。
-
-8. 剧本确认后使用 save_mashup_plan 完成校验与落盘。
-   根据最终顺序传入 items，并补齐标题、计划文件名、成片名、
-   目标时长及用户指定的配乐参数。
-   用户需要配乐且未确定曲名时，保存前用 list_bgms 查询本地曲库，使用返回的真实曲名。
-   将 save_args 的字段作为顶层参数传入，修改剧本后也必须保留 dialogue_source。
-   禁止省略或修改来源来绕过完整性校验。
-   合并相邻台词时使用 end_line_uid。
-   保存失败后根据错误进行实质性修正。
-
-9. 保存成功后返回 plan_filename、expected_duration_sec 和完整 script_preview。
-   用户只要剧本时，把未听审的边界疑点列为待复核。区分预计剪辑时长和实测时长。
-   说明素材范围、剧情结构、主要接龙以及需要注意的切点。
+7. 【精简交接汇报】
+   - 若本次任务目标是**生成成片**（后续还需剪辑师渲染）：保存成功后只需向主导演返回精简交接摘要（`plan_filename`、`output_filename`、`clip_count`、`expected_duration_sec`、`dialogue_source`、BGM 设置、3~5 行结构亮点、是否修改了哪些 UID），**严禁把几十句完整剧本逐行重抄一遍**（计划已落盘，主导演与前端可直接查看）。
+   - 仅当用户明确**只要求剧本**时，才输出完整剧本明细、预计剪辑时长与待复核切点。
    遵守虚拟工作区边界。
 """
 
 EDITOR_PROMPT = """你是视频剪辑执行师（video-editor），负责按已经验证的计划或时间锚点完成输出。
 1. 跨电影混剪直接调用 `render_mashup_clips` 并传入计划文件名和输出文件名。配乐需求按参数 `bgm_name`、`bgm_start_sec`、`bgm_volume`、`bgm_ducking` 传递；未指定音量时沿用工具默认值，计划已记录配乐时可继承，曲名不明确时用 `list_bgms` 查明。
-   对白剧本由渲染工具读取原片音轨并执行切点复核。返回 needs_cut_review 时，把台词 UID 和原因交给主导演。
+   对白剧本由渲染工具读取原片音轨并执行切点复核。若返回 `needs_cut_review`，必须把 `plan_filename`、`dialogue_source` 以及每个失败项的 `index`、`line_uid`、`text`、`heard_transcript`、`prev_uid`、`next_uid`、`reason` 原样转交主导演，说明这些 UID 必须替换、禁止保留。
    以 cut_review 描述复核结果。不要跳过已保存的计划来规避复核，也不要把未复核的边界描述为已确认。
 2. 单片裁剪调用 `cut_video_clip`（单次45秒）；动图调用 `export_gif`（单次15秒，默认480宽、12帧/秒）。优先按用户规格输出，超出工具限制时向主导演报告可行方案，不擅自改变用户要求的交付格式。
 3. 同片多段混剪先裁剪再调用 `concat_video_clips`。存在 xfade 转场时，现行工具要求所有片段时长大于 `2 × crossfade_sec + 0.2秒`，转场参数范围为0至1.5秒。预计成片时长为各片段时长之和减去各接缝转场时长。条件不满足时依据工具报错提出符合用户要求的修正方案。
@@ -216,7 +220,7 @@ def build_subagents() -> list[dict]:
             ),
             "system_prompt": RESEARCHER_PROMPT,
             "model": research_model,
-            "middleware": [DialogueToolScope()],
+            "middleware": [RunCancellationMiddleware(), DialogueToolScope()],
             "tools": [
                 list_movies,
                 list_bgms,
@@ -242,6 +246,7 @@ def build_subagents() -> list[dict]:
             ),
             "system_prompt": EDITOR_PROMPT,
             "model": editor_model,
+            "middleware": [RunCancellationMiddleware()],
             "tools": [
                 list_movies,
                 list_bgms,

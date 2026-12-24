@@ -1,0 +1,246 @@
+const SETTINGS_KEY = "reelcraft_appearance_v1";
+const english = {
+  "剪辑工作台": "Editing workspace",
+  "工作区": "Workspace",
+  "剪辑会话": "Editing chats",
+  "本地电影库": "Local film library",
+  "成品库": "Exports",
+  "剪辑计划": "Edit plans",
+  "关闭面板": "Close panel",
+  "收起会话栏": "Collapse chats",
+  "新建剪辑": "New edit",
+  "搜索会话": "Search chats",
+  "搜索会话标题与消息": "Search chat titles and messages",
+  "搜索标题或消息": "Search titles or messages",
+  "最近会话": "Recent chats",
+  "重新连接并刷新资源": "Reconnect and refresh",
+  "正在连接本地工作台": "Connecting to ReelCraft…",
+  "展开会话栏": "Show chats",
+  "会话详情": "Chat details",
+  "切换检视面板": "Toggle inspector",
+  "对话记录": "Conversation",
+  "剪辑输入区": "Edit prompt",
+  "回到最新消息": "Jump to latest",
+  "今天想剪点什么？": "What would you like to edit?",
+  "剪辑需求": "Describe your edit",
+  "描述你想剪的画面，或输入 @ 选择影片…": "Describe your edit, or type @ to pick a film…",
+  "添加影片": "Add films",
+  "全部影片": "All films",
+  "交付模式": "Output mode",
+  "自动": "Auto",
+  "只写剧本": "Script only",
+  "生成成片": "Render video",
+  "发送": "Send",
+  "停止任务": "Stop task",
+  "选择影片": "Choose films",
+  "筛选本地影片": "Filter local films",
+  "可选影片": "Available films",
+  "剪辑示例": "Quick starts",
+  "工作区检视": "Workspace inspector",
+  "检视内容": "Inspector tabs",
+  "刷新当前列表": "Refresh this list",
+  "扩大检视面板": "Expand inspector",
+  "关闭检视面板": "Close inspector",
+  "关闭": "Close",
+  "预览": "Preview",
+  "设置": "Settings",
+  "显示": "Appearance",
+  "主题": "Theme",
+  "深色": "Dark",
+  "浅色": "Light",
+  "跟随系统": "System",
+  "界面语言": "Interface language",
+  "字体": "Typeface",
+  "系统无衬线": "System sans-serif",
+  "书刊衬线": "Serif",
+  "剪辑灵感": "Editing ideas",
+  "隔空对话": "Cross-film dialogue",
+  "悬念短片": "Suspense cut",
+  "反差喜剧": "Comedy contrast",
+  "成品": "Exports",
+  "分镜": "Storyboard",
+  "电影库": "Film library",
+  "跨片对白": "Cross-film dialogue",
+  "剪名场面": "Cut a scene",
+  "制作动图": "Make a GIF",
+  "任务处理中": "Task in progress",
+  "没有匹配的会话。": "No matching chats.",
+  "发送首条需求后，会话会出现在这里。": "Your first chat appears here after you send a prompt.",
+  "正在读取剪辑计划…": "Loading edit plans…",
+  "该计划尚未出现在列表中，可以刷新后再试。": "The plan isn't in the list yet. Refresh to check again.",
+  "已保存的剪辑计划": "Saved edit plans",
+  "全部计划": "All plans",
+  "分镜视图": "Storyboard",
+  "原始 JSON": "Raw JSON",
+  "查看成片": "View export",
+  "引用到对话": "Reference in chat",
+  "按此计划出片": "Render this plan",
+  "放大": "Enlarge",
+  "本地成品库": "Local exports",
+  "搜索成品": "Search exports",
+  "成品类型": "Export type",
+  "全部": "All",
+  "视频": "Video",
+  "正在读取成品…": "Loading exports…",
+  "搜索本地电影": "Search local films",
+  "视频就绪": "Video available",
+  "缺少视频": "Video missing",
+  "无台词文件": "No transcript",
+  "正在读取片库…": "Loading film library…",
+  "没有匹配的影片。": "No matching films.",
+  "已连接本地工作台": "Connected to ReelCraft",
+  "本地服务未连接 · 点击重试": "Disconnected · Click to retry",
+  "继续提出修改意见…": "Describe your next revision…",
+  "正在取消任务": "Cancelling task",
+  "请按这份计划生成成片。": "Please render a video from this plan.",
+  "执行过程": "Activity",
+  "协作说明": "Agent update",
+  "执行异常": "Execution error",
+  "接收任务": "Task received",
+  "失败": "Failed",
+  "未确认完成": "Completion unconfirmed",
+  "正在取消": "Cancelling",
+  "已用时": "Working for",
+  "已取消 · 用时": "Cancelled after",
+  "执行结束 · 用时": "Ended after",
+  "连接中断 · 用时": "Disconnected after",
+  "用时": "Worked for",
+  "还没有执行记录。": "No activity yet.",
+  "正在终止媒体进程并清理本轮任务": "Stopping media processes and cleaning up the task",
+  "正在连接剪辑服务": "Connecting to the editing service",
+  "已取消本轮任务。已完成的文件仍可查看。": "Task cancelled. Completed files are still available.",
+  "本轮执行失败。": "This task failed.",
+  "连接已中断，任务退出状态暂未确认。": "Connection lost. The task's final state is unconfirmed.",
+  "带回草稿": "Restore draft",
+  "复制回复": "Copy reply",
+  "复制日志路径": "Copy log path",
+  "在会话中预览": "Preview in chat",
+  "侧栏预览": "Preview in inspector",
+  "查看分镜": "View storyboard",
+  "媒体进程已停止，等待剪辑任务退出": "Media processes stopped. Waiting for the task to exit.",
+  "未能确认取消请求。可以点击停止重试。": "Cancellation unconfirmed. Select Stop to retry.",
+  "有一轮任务正在运行，当前草稿已保留。": "A task is still running. Your draft has been kept.",
+  "已复制": "Copied",
+  "复制下方内容": "Copy the text below",
+  "会话名称": "Chat name",
+  "会话编号": "Chat ID",
+  "保存名称": "Save name",
+  "复制会话编号": "Copy chat ID",
+  "从本机列表移除": "Remove from this browser",
+  "请等待任务结束后再移除会话。": "Wait for the task to finish before removing this chat.",
+  "还原检视面板宽度": "Restore inspector width",
+  "正在刷新列表": "Refreshing list…",
+  "下载": "Download",
+  "实验样本": "Sample library",
+  "正式标注库": "Annotated library",
+  "当前筛选下没有成品。": "No exports match these filters.",
+  "还没有已保存的剪辑计划。": "No saved edit plans yet.",
+  "开启人声闪避": "Dialogue ducking on",
+  "关闭人声闪避": "Dialogue ducking off",
+  "片段": "Clip",
+  "引用此分镜": "Reference this clip",
+  "分镜顺序": "Clip order",
+  "原片起止时间": "Source timecode",
+  "委派工作": "Delegate work",
+  "检查电影库": "Check film library",
+  "查找本地配乐": "Find local soundtrack",
+  "查看分场大纲": "Inspect scene outline",
+  "检索台词": "Search dialogue",
+  "核对前后台词": "Check surrounding dialogue",
+  "核对原句上下文": "Check line context",
+  "检查已索引影片": "Check indexed films",
+  "查找语义相近的台词": "Find similar dialogue",
+  "查找指定台词": "Find a specific line",
+  "查找接话候选": "Find dialogue replies",
+  "查找台词之间的过渡": "Find a dialogue transition",
+  "编排跨电影对白": "Arrange cross-film dialogue",
+  "听审原片切点": "Review source cuts",
+  "保存混剪计划": "Save montage plan",
+  "读取计划文件": "Read plan file",
+  "写入计划文件": "Write plan file",
+  "更新计划文件": "Update plan file",
+  "读取原片信息": "Read source metadata",
+  "裁剪片段": "Trim clips",
+  "拼接剪辑片段": "Join clips",
+  "复核切点并渲染混剪": "Review cuts and render",
+  "导出动图": "Export GIF",
+  "更新任务步骤": "Update task steps",
+  "主导演": "Director",
+  "考据员": "Researcher",
+  "剪辑师": "Editor",
+  "导演组": "Editing team",
+  "处理任务": "Process task",
+  "导演组正在接收需求": "The editing team is receiving the prompt",
+  "这一步遇到问题，导演组正在处理": "A step hit a problem. The team is handling it.",
+  "导演组正在整理结果": "The editing team is preparing the result",
+  "执行失败": "Task failed",
+  "{0} 部影片": "{0} films",
+  "{0} 段": "{0} clips",
+  "已选 {0} 部": "{0} films selected",
+  "{0} 条台词": "{0} lines",
+  "{0} 秒": "{0} s",
+  "{0} 分 {1} 秒": "{0} min {1} s",
+  "预计 {0}": "Estimated {0}",
+  "实测 {0} 秒": "Actual {0} s",
+  "切入 {0} 秒": "Start at {0} s",
+  "音量 {0}%": "Volume {0}%",
+  "接话理由　{0}": "Transition rationale · {0}",
+  "计划备注　{0}": "Plan note · {0}",
+  "台词编号　{0}": "Line ID · {0}",
+  "移除 {0}": "Remove {0}",
+  "分镜 {0}": "Clip {0}",
+  "{0} 个中间片段": "{0} intermediate clips",
+  "引用剪辑计划 {0}": "Reference plan {0}",
+  "服务响应 HTTP {0}": "Service returned HTTP {0}",
+  "连接剪辑服务失败（HTTP {0}）": "Could not connect to the editing service (HTTP {0})",
+  "委派给{0}": "Delegate to {0}",
+  "{0}正在准备{1}": "{0} · Preparing to {1}",
+  "{0}正在{1}": "{0} · {1}"
+};
+
+function loadPreferences() {
+  try {
+    return JSON.parse(localStorage.getItem(SETTINGS_KEY)) || {};
+  } catch {
+    return {};
+  }
+}
+
+const stored = loadPreferences();
+export const preferences = {
+  theme: ["dark", "light", "system"].includes(stored.theme) ? stored.theme : "dark",
+  language: ["zh-CN", "en"].includes(stored.language) ? stored.language : "zh-CN",
+  font: ["system", "serif"].includes(stored.font) ? stored.font : "system",
+};
+
+export function t(source, ...values) {
+  const text = preferences.language === "en" && Object.hasOwn(english, source) ? english[source] : source;
+  return String(text ?? "").replace(/\{(\d+)\}/g, (match, index) => values[index] ?? match);
+}
+
+export function applyPreferences({ localize = true } = {}) {
+  const root = document.documentElement;
+  root.lang = preferences.language;
+  root.dataset.theme = preferences.theme;
+  root.dataset.font = preferences.font;
+  if (!localize) return;
+  for (const element of document.querySelectorAll("[data-i18n]")) {
+    element.textContent = t(element.dataset.i18n);
+  }
+  for (const [dataKey, attribute] of [["label", "aria-label"], ["title", "title"], ["placeholder", "placeholder"]]) {
+    for (const element of document.querySelectorAll(`[data-i18n-${dataKey}]`)) {
+      element.setAttribute(attribute, t(element.getAttribute(`data-i18n-${dataKey}`)));
+    }
+  }
+  document.title = "ReelCraft Studio · " + t("剪辑工作台");
+}
+
+export function changePreference(name, value) {
+  preferences[name] = value;
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(preferences));
+  } catch {
+    // The selected settings still apply for this page.
+  }
+  applyPreferences({ localize: name === "language" });
+}

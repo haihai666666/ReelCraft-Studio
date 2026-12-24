@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 import sysconfig
 import tempfile
 import threading
 import time
 from pathlib import Path
+
+from movie_editor_agent.render_run import RunCancelled, check_cancelled, run_media
 
 # 必须在导入 faster_whisper 之前配置国内镜像，防止首次拉取模型权重超时
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
@@ -218,7 +219,7 @@ def transcribe_audio_window(
             "pcm_s16le",
             str(wav_path),
         ]
-        proc = subprocess.run(
+        proc = run_media(
             cmd,
             capture_output=True,
             text=True,
@@ -239,6 +240,7 @@ def transcribe_audio_window(
         # 2. 加锁执行 Whisper 推理（防止多工具并发打爆 4GB 显存）
         t0 = time.perf_counter()
         with _ASR_LOCK:
+            check_cancelled()
             model, device_used = _get_whisper_model()
             segments_gen, _ = model.transcribe(
                 str(wav_path),
@@ -251,7 +253,10 @@ def transcribe_audio_window(
                 no_speech_threshold=0.6,
                 initial_prompt="普通话简体中文。",  # 极简风格锚定，避免长指令句被 Whisper 背诵复读
             )
-            seg_list = list(segments_gen)
+            seg_list = []
+            for segment in segments_gen:
+                check_cancelled()
+                seg_list.append(segment)
         elapsed = round(time.perf_counter() - t0, 2)
 
         utterances = _split_into_fine_sentences(
@@ -277,6 +282,8 @@ def transcribe_audio_window(
             },
             ensure_ascii=False,
         )
+    except RunCancelled:
+        raise
     except Exception as e:
         return json.dumps(
             {"ok": False, "error": f"局部语音识别异常: {e}"}, ensure_ascii=False

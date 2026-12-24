@@ -3,13 +3,16 @@
 ## 后端接口实现与前端链接
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import re
 import sys
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import quote
 
@@ -39,6 +42,7 @@ from movie_editor_agent.main_agent import (  # noqa: E402
     _extract_text,
     create_movie_editor_agent,
 )
+from movie_editor_agent.render_run import RenderRun, RunCancelled, current_run  # noqa: E402
 from movie_editor_agent.tools.transcript_tools import load_movie_dialogues  # noqa: E402
 
 load_env()
@@ -97,13 +101,18 @@ app.add_middleware(
 
 # 懒加载单例 Agent（保留 MemorySaver，支持同一 thread_id 多轮追问修改）
 _EDITOR_AGENT = None
+_AGENT_LOCK = Lock()
+_RUNS: dict[str, RenderRun] = {}
+_WORKERS: set[asyncio.Task] = set()
+_RUN_HISTORY_SECONDS = 3600
 
 
 def get_editor_agent():
     global _EDITOR_AGENT
-    if _EDITOR_AGENT is None:
-        _EDITOR_AGENT = create_movie_editor_agent()
-    return _EDITOR_AGENT
+    with _AGENT_LOCK:
+        if _EDITOR_AGENT is None:
+            _EDITOR_AGENT = create_movie_editor_agent()
+        return _EDITOR_AGENT
 
 
 MAX_RECURSION_LIMIT = 45
@@ -683,9 +692,34 @@ def api_download(filename: str):
 # =========================================================
 
 
+@app.get("/api/chat/runs/{run_id}")
+async def chat_run_status(run_id: str):
+    run = _RUNS.get(run_id)
+    if run is None:
+        raise HTTPException(404, "任务不存在或状态已过期")
+    return run.snapshot()
+
+
+@app.post("/api/chat/runs/{run_id}/cancel")
+async def cancel_chat_run(run_id: str):
+    run = _RUNS.get(run_id)
+    if run is None:
+        raise HTTPException(404, "任务不存在或状态已过期")
+    return run.cancel()
+
+
 @app.post("/api/chat/stream")
-def api_chat_stream(req: ChatRequest):
+async def api_chat_stream(req: ChatRequest):
     """流式运行 DeepAgent，将主导演/双子智能体思考、工具调用与新产媒体实时推送给前端。"""
+
+    now = time.monotonic()
+    for run_id, previous in list(_RUNS.items()):
+        if previous.finished_at is not None and now - previous.finished_at > _RUN_HISTORY_SECONDS:
+            del _RUNS[run_id]
+    if any(r.thread_id == req.thread_id and r.finished_at is None for r in _RUNS.values()):
+        raise HTTPException(409, "该会话的上一轮任务仍在处理，请稍后重试")
+    run = RenderRun(uuid.uuid4().hex, req.thread_id)
+    _RUNS[run.id] = run
 
     def event_stream():
         start_ts = time.perf_counter()
@@ -700,12 +734,14 @@ def api_chat_stream(req: ChatRequest):
             {
                 "message": "导演组已接单，正在调度团队分析需求...",
                 "log_file": trace_logger.rel_path,
+                "run_id": run.id,
             },
         )
 
         ns_role_map: dict[str, str] = {}
         pending_roles: list[str] = []
         tool_start_times: dict[str, float] = {}
+        tool_args: dict[str, dict[str, Any]] = {}
         announced_prep_tools: set[str] = set()
         final_answer = ""
         stream_iter = None
@@ -714,7 +750,9 @@ def api_chat_stream(req: ChatRequest):
         run_status = "completed"
 
         try:
+            run.check()
             agent = get_editor_agent()
+            run.check()
             config = {
                 "configurable": {"thread_id": req.thread_id},
                 "recursion_limit": effective_recursion_limit,
@@ -737,6 +775,7 @@ def api_chat_stream(req: ChatRequest):
             )
 
             for raw_event in stream_iter:
+                run.check()
                 # 兼容 LangGraph 双流 + subgraphs 的 3 元组 (ns, mode, data) 及 v2 dict 格式
                 if isinstance(raw_event, tuple) and len(raw_event) == 3:
                     ns, mode, data = raw_event
@@ -922,6 +961,8 @@ def api_chat_stream(req: ChatRequest):
                                     tc_name = tc.get("name", "")
                                     tc_args = tc.get("args", {})
                                     tool_start_times[tc_id] = time.perf_counter()
+                                    if tc_name in ("render_mashup_clips", "write_file", "edit_file") and isinstance(tc_args, dict):
+                                        tool_args[tc_id] = tc_args
 
                                     # 记录主导演即将委派给哪个子智能体
                                     if (
@@ -957,6 +998,7 @@ def api_chat_stream(req: ChatRequest):
                             tool_text = _extract_text(msg.content).strip()
                             tc_id = str(getattr(msg, "tool_call_id", "") or "")
                             t_start = tool_start_times.pop(tc_id, None)
+                            args = tool_args.pop(tc_id, {})
                             tool_dur = (
                                 round(time.perf_counter() - t_start, 2)
                                 if t_start is not None
@@ -1025,6 +1067,7 @@ def api_chat_stream(req: ChatRequest):
                                     or parsed_json.get("duration_sec"),
                                     "size_kb": parsed_json.get("file_size_kb"),
                                     "tool_name": msg.name,
+                                    "plan_filename": Path(str(args.get("plan_filename") or "")).name or None,
                                 }
                                 trace_logger.record_media(media_payload)
                                 yield _sse("media_created", media_payload)
@@ -1039,7 +1082,14 @@ def api_chat_stream(req: ChatRequest):
                                 msg.name in ("write_file", "edit_file")
                                 and "/plans/" in tool_text
                             ):
-                                yield _sse("plan_updated", {"detail": preview})
+                                filename = (
+                                    parsed_json.get("plan_filename")
+                                    if msg.name == "save_mashup_plan"
+                                    else Path(str(args.get("file_path") or "")).name
+                                )
+                                yield _sse(
+                                    "plan_updated", {"detail": preview, "filename": filename or None}
+                                )
 
                             # 熔断保护：检测子智能体陷入 ls/glob 沙箱路径死循环
                             if msg.name in ("ls", "glob", "read_file") and (
@@ -1065,48 +1115,86 @@ def api_chat_stream(req: ChatRequest):
                 if aborted_by_guard:
                     break
 
+        except RunCancelled:
+            run_status = "cancelled"
         except GeneratorExit:
-            # 客户端断开连接或点击停止时，静默退出（严禁再 yield）
-            run_status = "client_disconnected"
-            return
+            run.cancel()
+            run_status = "cancelled"
+            raise
         except Exception as exc:
-            run_status = "error"
-            err_text = f"{type(exc).__name__}: {exc}"
-            trace_logger.record_error(err_text)
-            yield _sse("error", {"message": err_text})
-            elapsed = round(time.perf_counter() - start_ts, 2)
-            yield _sse(
-                "done",
-                {
-                    "thread_id": req.thread_id,
-                    "elapsed_sec": elapsed,
-                    "log_file": trace_logger.rel_path,
-                },
-            )
-        else:
-            elapsed = round(time.perf_counter() - start_ts, 2)
-            yield _sse(
-                "done",
-                {
-                    "thread_id": req.thread_id,
-                    "elapsed_sec": elapsed,
-                    "log_file": trace_logger.rel_path,
-                },
-            )
+            if run.snapshot()["status"] == "cancelling":
+                run_status = "cancelled"
+            else:
+                run_status = "error"
+                err_text = f"{type(exc).__name__}: {exc}"
+                trace_logger.record_error(err_text)
+                yield _sse("error", {"message": err_text})
         finally:
-            trace_logger.close(status=run_status)
             if stream_iter is not None:
                 try:
                     stream_iter.close()
                 except Exception:
-                    pass
+                    logging.exception("Could not close the agent stream")
+            if run.snapshot()["status"] == "cancelling":
+                run_status = "cancelled"
+            trace_logger.close(status=run_status)
             try:
                 wait_for_all_tracers()
             except Exception:
                 pass
 
+        yield _sse(
+            "done",
+            {
+                **run.finish(run_status),
+                "thread_id": req.thread_id,
+                "elapsed_sec": round(time.perf_counter() - start_ts, 2),
+                "log_file": trace_logger.rel_path,
+            },
+        )
+
+    async def stream_response():
+        # Keep the generator and its LangGraph context on one worker thread.
+        loop = asyncio.get_running_loop()
+        events: asyncio.Queue[str | None] = asyncio.Queue()
+
+        def emit(frame):
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(events.put_nowait, frame)
+
+        def produce():
+            token = current_run.set(run)
+            try:
+                for frame in event_stream():
+                    emit(frame)
+            except Exception as exc:
+                logging.exception("Chat stream failed")
+                state = run.finish("error")
+                if state["status"] != "cancelled":
+                    emit(_sse("error", {"message": str(exc)}))
+                emit(_sse("done", state))
+            finally:
+                current_run.reset(token)
+                emit(None)
+
+        worker = asyncio.create_task(asyncio.to_thread(produce))
+        _WORKERS.add(worker)
+        worker.add_done_callback(_WORKERS.discard)
+        try:
+            while True:
+                try:
+                    frame = await asyncio.wait_for(events.get(), timeout=15)
+                except TimeoutError:
+                    yield ": keep-alive\n\n"
+                    continue
+                if frame is None:
+                    break
+                yield frame
+        finally:
+            run.cancel()
+
     return StreamingResponse(
-        event_stream(),
+        stream_response(),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

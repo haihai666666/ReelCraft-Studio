@@ -20,7 +20,11 @@ from movie_editor_agent.dialogue_engine.timing import (
     dialogue_cut_bounds,
     within_dialogue_duration,
 )
-from movie_editor_agent.tools.dialogue_tools import Source, validate_dialogue_rows
+from movie_editor_agent.tools.dialogue_tools import (
+    Source,
+    get_dialogue_draft,
+    validate_dialogue_rows,
+)
 
 INDEX_DIR = DATA_DIR / "index"
 DB_PATH = INDEX_DIR / "movie_lines.sqlite"
@@ -399,11 +403,81 @@ def _sanitize_plan_filename(plan_filename: str) -> str:
     return name
 
 
+def _item_uid_matches(item: dict, target_uid: str) -> bool:
+    uid = str(item.get("line_uid") or "").strip()
+    end_uid = str(item.get("end_line_uid") or "").strip()
+    label = f"{uid}..{end_uid}" if (end_uid and end_uid != uid) else uid
+    return target_uid in (uid, label)
+
+
+def _apply_item_patches(
+    base_items: list[dict],
+    replacements: list[dict] | None,
+    remove_uids: list[str] | None,
+) -> tuple[list[dict], list[str]]:
+    """在现有草稿或计划 items 上原地执行删除与替换，避免整本重写。"""
+    patched = [dict(x) for x in base_items]
+    patch_errors: list[str] = []
+
+    for raw_rem in remove_uids or ():
+        rem_uid = str(raw_rem or "").strip()
+        if not rem_uid:
+            continue
+        before_len = len(patched)
+        patched = [x for x in patched if not _item_uid_matches(x, rem_uid)]
+        if len(patched) == before_len:
+            patch_errors.append(f"remove_uids 中的 '{rem_uid}' 未在当前计划中找到。")
+
+    for rep in replacements or ():
+        if not isinstance(rep, dict):
+            patch_errors.append("replacements 中存在非字典项。")
+            continue
+        old_uid = str(rep.get("old_uid") or "").strip()
+        if not old_uid:
+            patch_errors.append("replacements 中的替换项缺少 old_uid。")
+            continue
+        match_idx = next(
+            (i for i, item in enumerate(patched) if _item_uid_matches(item, old_uid)),
+            None,
+        )
+        if match_idx is None:
+            patch_errors.append(f"replacements 中的 old_uid='{old_uid}' 未在当前计划中找到。")
+            continue
+
+        old_item = patched[match_idx]
+        new_items_raw = rep.get("new_items")
+        if isinstance(new_items_raw, list):
+            inserted = [dict(x) for x in new_items_raw if isinstance(x, dict)]
+            patched[match_idx : match_idx + 1] = inserted
+            continue
+
+        new_uid = str(rep.get("new_uid") or rep.get("line_uid") or "").strip()
+        if not new_uid:
+            # 空 new_uid 视为删除该条
+            patched.pop(match_idx)
+            continue
+
+        new_entry: dict = {
+            "line_uid": new_uid,
+            "reply_to": str(rep.get("reply_to") or old_item.get("reply_to") or "").strip(),
+        }
+        new_end = str(rep.get("end_line_uid") or "").strip()
+        if new_end:
+            new_entry["end_line_uid"] = new_end
+        patched[match_idx] = new_entry
+
+    return patched, patch_errors
+
+
 @tool
 def save_mashup_plan(
     plan_filename: str,
-    title: str,
-    items: list[dict],
+    title: str = "",
+    items: list[dict] | None = None,
+    draft_id: str = "",
+    base_plan_filename: str = "",
+    replacements: list[dict] | None = None,
+    remove_uids: list[str] | None = None,
     output_filename: str = "",
     target_min_sec: float = 0.0,
     target_max_sec: float = 0.0,
@@ -418,41 +492,179 @@ def save_mashup_plan(
     dialogue_source: Source | None = None,
 ) -> str:
     """【多电影台词混剪唯一专用落盘与硬校验工具】严禁使用 write_file/read_file 手写混剪 JSON！
-    直接从 SQLite 索引库查取真实起止时间，校验重复台词、相邻撞片、切点、句尾标点和总时长，
-    每个片段的预计切片时长必须在 0.3～8.5 秒内，合并相邻台词时按合并后的片段计。
-    校验通过后一次性写入 `/plans/<plan_filename>` 并返回完整剧本预览。
+    支持三种保存方式（优先使用前两种，避免手抄几十条 JSON）：
+    1. 传 `draft_id`（来自 generate_dialogue_plan）直接保存刚编排好的剧本，可选附带 `replacements` / `remove_uids` 微调；
+    2. 传 `base_plan_filename`（已有计划文件名）+ `replacements` / `remove_uids` 原地局部修补，自动继承原计划的标题、成片名、配乐与来源；
+    3. 手动传入完整 `items` 列表（每项含 line_uid、reply_to，跨相邻句可加 end_line_uid）。
 
     Args:
-        plan_filename: 本次任务的计划文件名。
-        title: 混剪标题。
-        items: 按播放顺序排列的台词清单（至少 2 条），每项为字典：
-               {"line_uid": "真实索引台词ID", "reply_to": "如何接住上一句"}（跨相邻句可加 "end_line_uid"）。
-        output_filename: 本次任务的预期输出成片名。
-        target_min_sec: 用户指定的目标最小时长（秒；不限填 0）。
-        target_max_sec: 用户指定的目标最大时长（秒；不限填 0）。
-        pad_before: 每句前缓冲秒数（默认 0.12，防止快起音吞首字）。
-        pad_after: 每句后缓冲秒数（默认 0.18，避免快语速吞尾字）。
+        plan_filename: 本次保存的目标计划文件名。
+        title: 混剪标题（使用 base_plan_filename 时可留空自动继承）。
+        items: 可选，完整台词清单；使用 draft_id 或 base_plan_filename 时可省略。
+        draft_id: 可选，generate_dialogue_plan 返回的草稿 ID，自动加载全部 items 与编排参数。
+        base_plan_filename: 可选，已有计划文件名（如 "funny_mashup_plan.json"），用于原地修改而不重跑全剧。
+        replacements: 可选，局部替换列表，每项为 {"old_uid": "旧UID", "new_uid": "新UID", "reply_to": "新接话理由"}（也支持 "new_items": [...] 一次替换多句，或空 new_uid 删除该句）。
+        remove_uids: 可选，需要从草稿/原计划中直接删除的 line_uid 列表。
+        output_filename: 本次任务的预期输出成片名（使用 base_plan_filename 时可留空继承）。
+        target_min_sec: 用户指定的目标最小时长（秒；不限填 0，draft_id/base_plan 可自动继承）。
+        target_max_sec: 用户指定的目标最大时长（秒；不限填 0，draft_id/base_plan 可自动继承）。
+        pad_before: 每句前缓冲秒数（默认 0.12）。
+        pad_after: 每句后缓冲秒数（默认 0.18）。
         require_adjacent_different_movies: 是否强制相邻两句不同电影（默认 True）。
-        bgm_name: 可选，用户要求或 `list_bgms` 确认的配乐名称；留空表示不配背景音乐。
-        bgm_start_sec: 可选，BGM 从音频自身第几秒开始切入（对齐视频 0 秒，默认 0.0）。
-        bgm_volume: 可选，BGM 相对音量（0.05~0.50，默认 0.22，低于电影台词）。
+        bgm_name: 可选，配乐名称（来自 list_bgms）；使用 base_plan_filename 时留空自动继承原配乐，传 "none" 可清除配乐。
+        bgm_start_sec: 可选，BGM 从音频自身第几秒开始切入（默认 0.0）。
+        bgm_volume: 可选，BGM 相对音量（0.05~0.50，默认 0.22）。
         bgm_ducking: 可选，是否开启人声自动闪避（默认 True）。
         verified_uids: 可选，已用原片核实切点的台词 UID，只豁免异常语速筛查。
-        dialogue_source: 自动对白计划必传 save_args 中的 sample 或 formal，普通检索计划可省略。
+        dialogue_source: 自动对白计划来源（sample 或 formal）；传 draft_id 或 base_plan_filename 时自动继承。
     """
     if not DB_PATH.exists():
         return json.dumps(
             {"ok": False, "error": "索引库尚未创建，请先运行 build_line_index.py"},
             ensure_ascii=False,
         )
-    if not isinstance(items, list) or len(items) < 2:
+
+    eff_title = (title or "").strip()
+    eff_output = (output_filename or "").strip()
+    eff_source = dialogue_source
+    eff_min_sec = float(target_min_sec)
+    eff_max_sec = float(target_max_sec)
+    eff_pad_b = float(pad_before)
+    eff_pad_a = float(pad_after)
+    eff_verified = list(verified_uids) if verified_uids is not None else None
+    eff_bgm_name = (bgm_name or "").strip()
+    eff_bgm_start = float(bgm_start_sec)
+    eff_bgm_vol = float(bgm_volume)
+    eff_bgm_duck = bool(bgm_ducking)
+
+    working_items: list[dict] | None = list(items) if isinstance(items, list) and items else None
+
+    if working_items is None and (draft_id or "").strip():
+        draft = get_dialogue_draft(draft_id)
+        if draft is None:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"找不到草稿 draft_id='{draft_id}'（可能已过期或服务已重启），请重新调用 generate_dialogue_plan。",
+                },
+                ensure_ascii=False,
+            )
+        working_items = [dict(x) for x in draft.get("items") or ()]
+        if eff_source is None:
+            eff_source = draft.get("dialogue_source")
+        if eff_min_sec <= 0 and draft.get("target_min_sec"):
+            eff_min_sec = float(draft["target_min_sec"])
+        if eff_max_sec <= 0 and draft.get("target_max_sec"):
+            eff_max_sec = float(draft["target_max_sec"])
+        if eff_pad_b == 0.12 and "pad_before" in draft:
+            eff_pad_b = float(draft["pad_before"])
+        if eff_pad_a == 0.18 and "pad_after" in draft:
+            eff_pad_a = float(draft["pad_after"])
+        if eff_verified is None and draft.get("verified_uids"):
+            eff_verified = list(draft["verified_uids"])
+
+    elif working_items is None and (base_plan_filename or "").strip():
+        base_name = _sanitize_plan_filename(base_plan_filename)
+        base_path = WORKSPACE_DIR / "plans" / base_name
+        if not base_path.exists():
+            return json.dumps(
+                {"ok": False, "error": f"找不到基础计划文件: /plans/{base_name}"},
+                ensure_ascii=False,
+            )
+        try:
+            base_doc = json.loads(base_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return json.dumps(
+                {"ok": False, "error": f"解析基础计划文件失败: {exc}"},
+                ensure_ascii=False,
+            )
+        raw_clips = base_doc.get("clips") or base_doc.get("segments") or []
+        working_items = []
+        for clip in raw_clips:
+            if not isinstance(clip, dict):
+                continue
+            raw_uid = str(clip.get("line_uid") or "").strip()
+            entry: dict = {"reply_to": str(clip.get("reply_to") or "").strip()}
+            if ".." in raw_uid:
+                s_uid, e_uid = raw_uid.split("..", 1)
+                entry["line_uid"] = s_uid.strip()
+                entry["end_line_uid"] = e_uid.strip()
+            else:
+                entry["line_uid"] = raw_uid
+            working_items.append(entry)
+
+        if not eff_title:
+            eff_title = str(base_doc.get("title") or "").strip()
+        if not eff_output:
+            eff_output = str(base_doc.get("final_output") or "").strip()
+        if eff_source is None and base_doc.get("dialogue_source") in ("sample", "formal"):
+            eff_source = base_doc["dialogue_source"]
+        if eff_min_sec <= 0 and base_doc.get("target_min_sec"):
+            eff_min_sec = float(base_doc["target_min_sec"])
+        if eff_max_sec <= 0 and base_doc.get("target_max_sec"):
+            eff_max_sec = float(base_doc["target_max_sec"])
+        base_assembly = base_doc.get("assembly") or {}
+        if isinstance(base_assembly, dict):
+            if eff_pad_b == 0.12 and "pad_before" in base_assembly:
+                eff_pad_b = float(base_assembly["pad_before"])
+            if eff_pad_a == 0.18 and "pad_after" in base_assembly:
+                eff_pad_a = float(base_assembly["pad_after"])
+            base_bgm = base_assembly.get("bgm")
+            if not eff_bgm_name and isinstance(base_bgm, dict) and base_bgm.get("name"):
+                eff_bgm_name = str(base_bgm["name"]).strip()
+                if eff_bgm_start == 0.0 and "start_sec" in base_bgm:
+                    eff_bgm_start = float(base_bgm["start_sec"])
+                if eff_bgm_vol == 0.22 and "volume" in base_bgm:
+                    eff_bgm_vol = float(base_bgm["volume"])
+                if "ducking" in base_bgm:
+                    eff_bgm_duck = bool(base_bgm["ducking"])
+
+    if working_items is None:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": "请提供 items、draft_id 或 base_plan_filename 之一。",
+            },
+            ensure_ascii=False,
+        )
+
+    if replacements or remove_uids:
+        working_items, patch_errors = _apply_item_patches(
+            working_items, replacements, remove_uids
+        )
+        if patch_errors:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "saved": False,
+                    "validation_errors": patch_errors,
+                },
+                ensure_ascii=False,
+            )
+
+    if len(working_items) < 2:
         return json.dumps(
             {"ok": False, "error": "items 至少需要包含 2 条台词。"},
             ensure_ascii=False,
         )
 
-    safe_pad_b = max(0.0, min(0.5, float(pad_before)))
-    safe_pad_a = max(0.0, min(0.5, float(pad_after)))
+    if eff_bgm_name.lower() in {"none", "null", "无"}:
+        eff_bgm_name = ""
+
+    items = working_items
+    title = eff_title
+    output_filename = eff_output
+    dialogue_source = eff_source
+    target_min_sec = eff_min_sec
+    target_max_sec = eff_max_sec
+    verified_uids = eff_verified
+    bgm_name = eff_bgm_name
+    bgm_start_sec = eff_bgm_start
+    bgm_volume = eff_bgm_vol
+    bgm_ducking = eff_bgm_duck
+
+    safe_pad_b = max(0.0, min(0.5, eff_pad_b))
+    safe_pad_a = max(0.0, min(0.5, eff_pad_a))
 
     expanded_ranges: list[tuple[int, list[str], str]] = []
     all_uids_needed: set[str] = set()
@@ -737,6 +949,10 @@ def save_mashup_plan(
         "assembly": assembly_doc,
         "clips": resolved_clips,
     }
+    if target_min_sec > 0:
+        plan_doc["target_min_sec"] = round(float(target_min_sec), 2)
+    if target_max_sec > 0:
+        plan_doc["target_max_sec"] = round(float(target_max_sec), 2)
     if dialogue_source is not None:
         plan_doc["dialogue_source"] = dialogue_source
     plan_file_path.write_text(
