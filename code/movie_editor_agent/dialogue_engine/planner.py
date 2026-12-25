@@ -15,6 +15,7 @@ from .retrieval import (
     DialogueIndex,
     DialogueLine,
     build_index,
+    _plain,
     needs_timing_check,
     recall_next,
 )
@@ -56,7 +57,7 @@ class DialoguePlan:
     def items(self) -> list[dict[str, str]]:
         return [
             {
-                "line_uid": c.line.uid,
+                **c.line.item(),
                 "reply_to": c.reasons[0],
             }
             for c in self.steps
@@ -110,7 +111,7 @@ def _timings(lines: list[DialogueLine], cfg: PlanConfig):
         if uid not in gaps:
             raise ValueError(f"原始台词库缺少 {uid}")
 
-        before, after = gaps[uid]
+        before, after = gaps[uid][0], gaps[line.last_uid][1]
         start, end = round(line.start_sec, 2), round(line.end_sec, 2)
         est_start, est_end = dialogue_cut_bounds(start, end, cfg.pad_before, cfg.pad_after)
         cut_start, cut_end = dialogue_cut_bounds(
@@ -137,7 +138,14 @@ def _events(c: Candidate) -> set[str]:
         if reason.startswith("接龙「"):
             events.add("接龙")
 
-        if reason in {"反问→认同", "反向命令"}:
+        if reason in {
+            "反问→认同",
+            "反向命令",
+            "否认→承认",
+            "威胁→不在乎",
+            "夸奖→嘲讽",
+            "正经提问→荒诞回答",
+        }:
             events.add("反转")
 
     if set(c.line.tag.acts) & {"拒绝", "威胁", "挑衅", "反击", "命令"}:
@@ -187,12 +195,13 @@ def plan_dialogue(
     if len({line.movie_name for line in lines}) < 2:
         raise ValueError(f"至少需要两部有可用台词的电影，单段时长需在 {DIALOGUE_CLIP_RANGE} 内")
 
-    keys = {line.uid: _key(line) for line in lines}
+    keys = {line.uid: line.keys for line in lines}
 
     questions = [
         line
         for line in lines
         if line.tag.question_mode == "真实询问"
+        and set(line.tag.asks) & {"身份", "来意", "去向", "原因"}
         and line.tag.completeness == "完整"
         and not line.tag.review_reasons
     ]
@@ -250,10 +259,16 @@ def plan_dialogue(
 
     def opening(line):
         active = bool(set(line.tag.acts) & {"提问", "挑衅", "命令"})
+        text = _plain(line.text)
         return (
             first not in line.tag.asks,
             -preference(line),
+            first == "身份" and not text.startswith(("你是谁", "您是谁", "你到底是", "你究竟是", "你叫什么", "你是什么人")),
             not active,
+            line.tag.question_mode != "真实询问",
+            not 5 <= len(text) <= 16,
+            not line.text.endswith(("？", "?", "！", "!")),
+            -max((pool.weights[w] for w in pool.words.get(line.uid, ())), default=0),
             line.uid,
         )
 
@@ -271,6 +286,14 @@ def plan_dialogue(
     )
 
     target = (cfg.min_sec + cfg.max_sec) / 2
+
+    def priority(state):
+        # 节拍由下一句回答触发。为已提出目标问题的路径留出一轮回答机会。
+        # 此分数只用于保留搜索分支，最终仍按真实接点和实际时长选胜者。
+        needed = cfg.beats[state.stage] if state.stage < len(cfg.beats) else None
+        last = state.path[-1].line
+        asking = needed in last.tag.asks and last.tag.question_mode == "真实询问"
+        return state.value + 5 * state.stage + (6 if asking else 0)
 
     frontier = [
         _State(
@@ -290,8 +313,17 @@ def plan_dialogue(
 
         for path, elapsed, cut, stage, value in frontier:
             tail = path[-1].line.uid
-            used = {keys[c.line.uid] for c in path}
+            used = {k for c in path for k in keys[c.line.uid]}
             movies = Counter(c.line.movie_name for c in path)
+            recent = Counter(c.reasons[0].split("」")[0] for c in path[-10:])
+            texts = {_plain(c.line.text) for c in path}
+            recent_words = Counter(w for c in path[-16:] for w in pool.words.get(c.line.uid, ()))
+            all_chain_words = Counter(
+                c.reasons[0].split("「", 1)[1].split("」", 1)[0]
+                for c in path
+                if c.reasons[0].startswith("接龙「") and "」" in c.reasons[0]
+            )
+            running_chain = sum(c.reasons[0].startswith(("接龙", "动作呼应", "句式呼应")) for c in path[-3:])
 
             moves = [(c,) for c in choices(tail)]
 
@@ -304,9 +336,9 @@ def plan_dialogue(
                 if size > cfg.max_lines:
                     continue
 
-                new_keys = {keys[c.line.uid] for c in move}
+                new_keys = {k for c in move for k in keys[c.line.uid]}
 
-                if len(new_keys) < len(move) or used & new_keys:
+                if used & new_keys or len(new_keys) < sum(len(keys[c.line.uid]) for c in move):
                     continue
 
                 total, cut_time = elapsed, cut
@@ -333,8 +365,26 @@ def plan_dialogue(
 
                     counts[movie] += 1
 
-                    if c.reasons[0] == prev.reasons[0]:
-                        score -= 2
+                    repeat = recent[c.reasons[0].split("」")[0]]
+                    score -= 2.8 * repeat
+                    if _plain(c.line.text) in texts:
+                        score -= 5
+                    # 同一词的问、答、翻转可连用三句，继续循环或在整剧中二次复用同一接龙词时强力降权。
+                    uses = max((recent_words[w] for w in pool.words.get(c.line.uid, ())), default=0)
+                    if uses >= 3 and "反转" not in events:
+                        score -= 3 * (uses - 2)
+                    if c.reasons[0].startswith("接龙「") and "」" in c.reasons[0]:
+                        cw = c.reasons[0].split("「", 1)[1].split("」", 1)[0]
+                        if all_chain_words[cw] >= 1:
+                            score -= 3.5 * all_chain_words[cw]
+                    if "接龙" in events and "接龙" in _events(prev) and repeat:
+                        score -= 1.5
+                    if c.reasons[0] in {"认同→评价", "评价→认同"} and not pool.words.get(c.line.uid):
+                        score -= 2.2
+                    if c.reasons[0].startswith(("接龙", "动作呼应", "句式呼应")):
+                        score -= (0, 0, 1.25, 3.6)[running_chain]
+                    if c.reasons[0].startswith(("短回应", "结果评价", "问答", "否认→承认", "威胁→不在乎", "夸奖→嘲讽", "正经提问→荒诞回答")):
+                        score += 1
 
                     if "连续提问" in c.reasons and set(prev.line.tag.asks) & set(
                         c.line.tag.asks
@@ -375,7 +425,7 @@ def plan_dialogue(
         frontier = []
         tails = Counter()
 
-        for state in sorted(expanded, key=lambda s: -s.value):
+        for state in sorted(expanded, key=priority, reverse=True):
             uid = state.path[-1].line.uid
 
             if tails[uid] < 2:

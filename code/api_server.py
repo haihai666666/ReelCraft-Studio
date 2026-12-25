@@ -371,6 +371,12 @@ class _RunTraceLogger:
         parsed_json: Any = None,
         duration_sec: float | None = None,
     ) -> None:
+        if tool_name == "save_mashup_plan" and isinstance(parsed_json, dict):
+            review = parsed_json.get("script_review")
+            if isinstance(review, dict) and not review.get("reused") and review.get("usage"):
+                for key in self.token_usage:
+                    self.token_usage[key] += int(review["usage"].get(key) or 0)
+                self._write_record({"event": "script_review", "actor": actor, **review})
         if ok is True:
             self.tool_ok_counts[tool_name] = self.tool_ok_counts.get(tool_name, 0) + 1
         elif ok is False:

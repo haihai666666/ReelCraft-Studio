@@ -6,7 +6,7 @@ import sqlite3
 import uuid
 from collections import OrderedDict
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from functools import lru_cache
 from statistics import median
 from threading import Lock
@@ -14,6 +14,7 @@ from typing import Literal
 
 from langchain_core.tools import tool
 
+from ..config import WORKSPACE_DIR
 from ..dialogue_engine.bridge import find_bridges
 from ..dialogue_engine.planner import NoDialoguePlan, PlanConfig, _usable, plan_dialogue
 from ..dialogue_engine.retrieval import (
@@ -24,8 +25,12 @@ from ..dialogue_engine.retrieval import (
     line_key,
     load_annotated_lines,
     load_sample_lines,
+    merge_vectors,
     recall_next,
 )
+from ..dialogue_engine.units import resolve_span, review_units
+from ..dialogue_engine.timing import REVIEW_CACHE_VERSION
+from ..dialogue_engine.review import Script, review_script
 from ..dialogue_engine.storage import DB_PATH, AnnotationConfig
 
 
@@ -70,9 +75,9 @@ def _rejected_cut_uids() -> frozenset[str]:
                 """
                 SELECT DISTINCT line_uid
                 FROM cut_review_cache
-                WHERE cache_version = 1 AND status = 'needs_review'
-                  AND line_uid != '' AND line_uid NOT LIKE '%..%'
-                """
+                WHERE cache_version = ? AND status = 'needs_review'
+                  AND line_uid != ''
+                """, (REVIEW_CACHE_VERSION,),
             ).fetchall()
             return frozenset(r[0] for r in rows)
     except sqlite3.Error:
@@ -99,23 +104,67 @@ def _load(source, stamp):
     return build_index(lines, use_vectors=bool(lines))
 
 
-def _run(source: PlanningSource, cfg, action, exclude_uids=None, keep_uids=()):
+@lru_cache(maxsize=2)
+def _units(source, stamp):
+    return review_units(_load(source, stamp).by_uid)
+
+
+def _plan_used_uids(plan_filename: str) -> set[str]:
+    """从已有计划文件读取全部已用台词 UID，避免局部查询重复召回。"""
+    cleaned = (plan_filename or "").strip().replace("\\", "/")
+    if not cleaned:
+        return set()
+    for prefix in ("/plans/", "plans/"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+    path = WORKSPACE_DIR / "plans" / cleaned.split("/")[-1]
+    if not path.is_file():
+        return set()
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return set()
+    clips = doc.get("clips") or doc.get("segments") or []
+    return {
+        str(c.get("line_uid") or "").strip()
+        for c in clips
+        if isinstance(c, dict) and c.get("line_uid")
+    }
+
+
+def _head(label):
+    return label.split("..", 1)[0]
+
+
+def _run(source: PlanningSource, cfg, action, exclude_uids=None, keep_uids=(), *, min_movies=2):
     """统一处理索引获取、素材筛选、去重和工具异常。"""
     selected: Source = "formal" if source == "auto" else source
     fallback_reason = None
     try:
-        rejected_uids = _rejected_cut_uids() - set(keep_uids or ())
-        base = _load(selected, _stamp(selected))
+        keep = {_head(u) for u in keep_uids}
+        rejected_uids = _rejected_cut_uids()
+        stamp = _stamp(selected)
+        units = _units(selected, stamp)
+        def allowed(line):
+            anchor = line.uid in keep
+            return (_usable(line, replace(cfg, movies=()) if anchor else cfg)
+                    and (anchor or line.label not in rejected_uids))
         if source == "auto":
             formal_movies = {
                 line.movie_name
-                for line in base.by_uid.values()
-                if _usable(line, cfg) and line.uid not in rejected_uids
+                for line in units.lines.values()
+                if allowed(line)
             }
-            if len(formal_movies) < 2:
-                fallback_reason = "当前范围内正式库没有至少两部电影的可用标注，已改用实验样本"
+            if len(formal_movies) < min_movies:
+                fallback_reason = (
+                    "当前范围内正式库没有可用标注，已改用实验样本"
+                    if min_movies == 1
+                    else "当前范围内正式库没有至少两部电影的可用标注，已改用实验样本"
+                )
                 selected = "sample"
-                base = _load(selected, _stamp(selected))
+                stamp = _stamp(selected)
+                units = _units(selected, stamp)
+        base = _load(selected, stamp)
         bank = base.by_uid
         if not bank:
             raise ValueError("当前数据源没有匹配标注，请检查模型、版本和标注进度")
@@ -131,19 +180,20 @@ def _run(source: PlanningSource, cfg, action, exclude_uids=None, keep_uids=()):
         blocked = set()
 
         for uid in exclude_uids or ():
-            line = bank[uid]
-            blocked.add(line_key(line.movie_name, line.text))
+            head = _head(uid)
+            if head in keep:
+                continue
+            line = units.lines.get(units.owner.get(head, head)) or bank[head]
+            blocked.update(line.keys)
 
         lines = [
             line
-            for line in bank.values()
-            if _usable(line, cfg)
-            and line.uid not in rejected_uids
-            and line_key(line.movie_name, line.text) not in blocked
+            for line in units.lines.values()
+            if allowed(line) and not line.keys & blocked
         ]
 
         pool = build_index(lines, use_vectors=False)
-        pool.vectors = base.vectors
+        merge_vectors(pool, base.vectors)
 
         data = action(pool, selected)
 
@@ -151,6 +201,7 @@ def _run(source: PlanningSource, cfg, action, exclude_uids=None, keep_uids=()):
             ok=True,
             loaded=len(bank),
             available=len(lines),
+            merged=sum(bool(line.parts) for line in lines),
             **data,
         )
 
@@ -174,10 +225,153 @@ def _run(source: PlanningSource, cfg, action, exclude_uids=None, keep_uids=()):
 def _row(line):
     """生成适合 Agent 阅读的精简台词信息。"""
     return {
-        "line_uid": line.uid,
+        **line.item(),
         "movie": line.movie_name,
         "text": line.text,
     }
+
+
+def _check_replacement(line, pad_before, pad_after):
+    """候选同时执行原声切点定位与实切窗口独立听审预检，避免换入编码后翻车的台词。"""
+    from .cut_review import check_segment, hear_window, review_cut
+    from .video_tools import _resolve_video_path, _probe_summary
+    from ..dialogue_engine.timing import (
+        dialogue_cut_bounds,
+        limit_dialogue_padding,
+        within_dialogue_duration,
+    )
+
+    path = _resolve_video_path(line.movie_name)[1]
+    duration = _probe_summary(path)["duration_sec"]
+    uri = (INDEX_DIR / "movie_lines.sqlite").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        gap, raw = db.execute("SELECT gap_before_sec,raw_asr_text FROM movie_lines WHERE line_uid=?",
+                              (line.uid,)).fetchone()
+        after = db.execute("SELECT gap_after_sec FROM movie_lines WHERE line_uid=?", (line.last_uid,)).fetchone()[0]
+    span = (line.start_sec, line.end_sec)
+    proposed = dialogue_cut_bounds(*span, pad_before, pad_after, gap, after, video_end=duration)
+    result = review_cut(path, line.text, span, proposed, duration, line_uid=line.label,
+                        raw_asr_text="" if line.parts else raw)
+    if result.status == "needs_review":
+        return False
+    cut_s, cut_e = result.start_sec, result.end_sec
+    if result.speech_start_sec is not None and result.speech_end_sec is not None:
+        cut_s, cut_e = limit_dialogue_padding(
+            result.speech_start_sec, result.speech_end_sec, cut_s, cut_e,
+        )
+    if not within_dialogue_duration(round(cut_e - cut_s, 3)):
+        return False
+    if result.status == "matched_words":
+        heard = hear_window(path, cut_s, cut_e)
+        if check_segment(line.text, heard, []):
+            return False
+    return True
+
+
+def prepare_dialogue_items(
+    source,
+    items,
+    rules,
+    verified,
+    previous=None,
+    repair_uids=(),
+    *,
+    prior_labels=None,
+):
+    """只将当前来源中完整且可用的真实台词交给审稿人，之后仍由保存工具做硬校验。"""
+    stamp = _stamp(source)
+    units = _units(source, stamp)
+    base = _load(source, stamp)
+    rejected = _rejected_cut_uids()
+    fixes = {_head(u) for u in repair_uids}
+    cfg = PlanConfig(**rules["config"], verified_uids=tuple(verified))
+    excluded = set()
+    for u in rules.get("exclude", ()):
+        head = _head(u)
+        if head in base.by_uid:
+            excluded.update((units.lines.get(units.owner.get(head, head)) or base.by_uid[head]).keys)
+    lines = [l for l in units.lines.values() if _usable(l, cfg)
+             and l.label not in rejected and not l.keys & excluded]
+    bank = {l.uid: l for l in lines}
+    ids, seen = [], set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("对白条目必须为字典")
+        raw = item.get("line_uids") or []
+        label = str(item.get("line_uid") or (raw[0] if raw else "")).strip()
+        uid, _, tail = label.partition("..")
+        end = str(item.get("end_line_uid") or tail or (raw[-1] if len(raw) > 1 else "")).strip()
+        if uid in fixes and uid in base.by_uid and uid not in units.lines:
+            # 旧计划可能直接取了尾句。只能用它定位待替换位置，不能作为新素材。
+            line = base.by_uid[uid]
+        else:
+            line = resolve_span(base.by_uid, units, uid, end)
+        if line.uid not in fixes and (line.label in rejected or line.keys & excluded or not _usable(line, cfg)):
+            raise ValueError(f"{uid} 不在当前可用对白中，请检查来源、排除列表及原音轨复核结果")
+        if line.keys & seen:
+            raise ValueError(f"同片重复台词 {line.label}")
+        seen.update(line.keys)
+        bank[uid] = line
+        ids.append(uid)
+    labels = [bank[u].label for u in ids]
+    pool = build_index(list(bank.values()), use_vectors=False)
+    merge_vectors(pool, base.vectors)
+    script = Script(pool, cfg, tuple(ids))
+    # 手动替换场景：标记相对原计划新增的边，防止自由接话断链或时长/收尾节拍破坏被静默保存
+    if not fixes and prior_labels:
+        prior_heads = [_head(u) for u in prior_labels]
+        script.original = set(zip(prior_heads, prior_heads[1:]))
+        if script.quality(tuple(ids), elastic_sec=True) is None:
+            if problem := script.diagnose_invalid(tuple(ids)):
+                raise ValueError(problem)
+    prior_reviewed = previous and previous.get("status") in {"passed", "revised", "retained"}
+    if not fixes and prior_reviewed and previous.get("labels") == labels:
+        return script.items(ids), {**previous, "reused": True}
+    repairs = []
+    if fixes:
+        @lru_cache(maxsize=48)
+        def check(uid):
+            return _check_replacement(bank[uid], cfg.pad_before, cfg.pad_after)
+
+        repairs = script.repair(fixes, lambda line: check(line.uid))
+        rules["exclude"].extend(bank[u].label for u in sorted(fixes))
+    focus = None
+    if repairs and prior_reviewed and previous.get("labels") == labels:
+        focus = {i for i, u in enumerate(script.ids, 1) if u not in ids}
+    revised, report = review_script(script, focus=focus)
+    if repairs:
+        report["repairs"] = repairs
+    report["labels"] = [bank[x["line_uid"]].label for x in revised]
+    if focus is not None:
+        report["focus"] = sorted(focus)
+        unresolved = set(previous.get("needs_replacement", ())) & set(report["labels"])
+        report["needs_replacement"] = sorted(unresolved.union(report.get("needs_replacement", ())))
+    return revised, report
+
+
+def saved_clip_errors(source, clips):
+    """旧剧本和手改剧本也不能越过二次审查，时间和原文均以所选标注库为准。"""
+    stamp = _stamp(source)
+    units = _units(source, stamp)
+    raw = _load(source, stamp).by_uid
+    seen, errors = set(), {}
+    for pos, clip in enumerate(clips):
+        try:
+            label = str(clip.get("line_uid") or "")
+            uid, _, tail = label.partition("..")
+            line = resolve_span(raw, units, uid, tail)
+            if line.label != label:
+                raise ValueError(f"剧本只取了半句，请重新保存完整范围 {line.label}")
+            if (line.movie_name != clip.get("movie_name") or _plain(line.text) != _plain(clip.get("text") or "")
+                    or abs(float(clip["start_sec"]) - line.start_sec) > .01
+                    or abs(float(clip["end_sec"]) - line.end_sec) > .01):
+                raise ValueError("剧本原文、来源或时间与标注索引不一致，请重新保存")
+            if line.keys & seen:
+                raise ValueError("同一电影内的台词重复使用")
+            seen.update(line.keys)
+        except (KeyError, ValueError, TypeError) as exc:
+            errors[pos] = str(exc)
+    return errors
 
 
 def validate_dialogue_rows(
@@ -187,7 +381,9 @@ def validate_dialogue_rows(
     verified: set[str],
 ) -> list[str]:
     """保存前核对所有台词的来源与原文，并重新检查单句的完整性与历史音轨复核状态。"""
-    bank = _load(source, _stamp(source)).by_uid
+    stamp = _stamp(source)
+    bank = _load(source, stamp).by_uid
+    units = _units(source, stamp)
     if not bank:
         raise ValueError("当前数据源没有匹配标注，请检查模型、版本和标注进度")
     cfg = PlanConfig(verified_uids=tuple(verified))
@@ -195,7 +391,11 @@ def validate_dialogue_rows(
     errors = []
 
     for idx, uids, _ in expanded_ranges:
-        if len(uids) == 1 and uids[0] in rejected:
+        if problem := units.check(uids):
+            errors.append(f"第 {idx + 1} 段 {uids[0]} {problem}")
+            continue
+        label = uids[0] if len(uids) == 1 else f"{uids[0]}..{uids[-1]}"
+        if label in rejected:
             errors.append(
                 f"第 {idx + 1} 段 {uids[0]} 已在原片音轨复核中判定为不可靠对齐，禁止继续使用，请更换其他台词"
             )
@@ -229,6 +429,8 @@ def _boundary_review(plan):
         for candidate in plan.steps:
             line = candidate.line
             row = db.execute(sql, (line.uid,)).fetchone()
+            if row and line.parts:
+                row = (row[0], db.execute(sql, (line.last_uid,)).fetchone()[1])
 
             if row is None:
                 raise ValueError(f"原库缺少 {line.uid}")
@@ -236,7 +438,7 @@ def _boundary_review(plan):
             if any(g is None or g < 0.04 for g in row):
                 result.append(
                     {
-                        "line_uid": line.uid,
+                        **line.item(),
                         "start_sec": line.start_sec,
                         "end_sec": line.end_sec,
                         "gaps": row,
@@ -249,13 +451,14 @@ def _boundary_review(plan):
 @tool
 def find_dialogue_lines(
     keyword: str,
-    source: Source = "sample",
+    source: PlanningSource = "auto",
     movies: list[str] | None = None,
     top_k: int = 8,
 ) -> str:
     """在当前标注库按台词原文片段查找可用 UID。
 
-    sample 使用实验样本，formal 使用正式标注缓存。
+    source 默认 auto，优先查正式库，限定范围内没有可用标注时才用实验样本。
+    指定 formal 或 sample 时只查对应库。返回的 source 是实际数据源。
     keyword 填写希望查找的真实台词文字或关键词。
     movies 可指定允许使用的电影名称。
     """
@@ -276,22 +479,26 @@ def find_dialogue_lines(
 
     cfg = PlanConfig(movies=tuple(movies or ()))
 
-    return _run(source, cfg, search)
+    # 查原文只需要一部电影，不能因限定单片而切回样本库。
+    return _run(source, cfg, search, min_movies=1)
 
 
 @tool
 def search_dialogue_replies(
     source_uid: str,
-    source: Source = "sample",
+    source: PlanningSource = "auto",
     used_uids: list[str] | None = None,
+    plan_filename: str = "",
     movies: list[str] | None = None,
     top_k: int = 5,
     playful: bool = True,
 ) -> str:
     """给定上一句台词的 UID，召回其他电影中能够接话的候选台词。
 
+    source 默认 auto，优先用正式库，当前范围内可用影片不足两部时才用实验样本。
+    指定 formal 或 sample 时只查对应库。返回的 source 是实际数据源。
     返回候选原文、电影、UID、分数和接话理由。
-    used_uids 填写当前作品已经使用的台词。
+    used_uids 或 plan_filename 可用于自动排除当前作品已经使用的台词（传 plan_filename 时自动读取全量已用 UID，无需手动 read_file）。
     playful 为 True 时允许反问认同和反向命令等趣味衔接。
     """
 
@@ -301,7 +508,7 @@ def search_dialogue_replies(
 
         hits = recall_next(
             pool,
-            source_uid,
+            _head(source_uid),
             top_k=top_k,
             playful=playful,
         )
@@ -317,7 +524,7 @@ def search_dialogue_replies(
             ],
         }
 
-    excluded = set(used_uids or ()) - {source_uid}
+    excluded = (set(used_uids or ()) | _plan_used_uids(plan_filename)) - {source_uid}
     cfg = PlanConfig(movies=tuple(movies or ()))
 
     return _run(source, cfg, search, excluded, keep_uids=(source_uid,))
@@ -327,8 +534,9 @@ def search_dialogue_replies(
 def search_dialogue_bridges(
     start_uid: str,
     end_uid: str,
-    source: Source = "sample",
+    source: PlanningSource = "auto",
     used_uids: list[str] | None = None,
+    plan_filename: str = "",
     movies: list[str] | None = None,
     min_middle: int = 1,
     max_middle: int = 3,
@@ -337,8 +545,10 @@ def search_dialogue_bridges(
 ) -> str:
     """在两条已经确定的台词之间寻找跨电影过渡台词。
 
+    source 默认 auto，优先用正式库，当前范围内可用影片不足两部时才用实验样本。
+    指定 formal 或 sample 时只查对应库。返回的 source 是实际数据源。
     start_uid 和 end_uid 为前后两句真实 UID。
-    used_uids 为当前作品已经使用的台词。
+    used_uids 或 plan_filename 可用于自动排除当前作品已经使用的台词（传 plan_filename 时自动读取全量已用 UID，无需手动 read_file）。
     返回的 middle 仅包含需要插入的中间台词。
     end_reason 表示最后一条中间台词如何接到终点。
     """
@@ -349,8 +559,8 @@ def search_dialogue_bridges(
 
         paths = find_bridges(
             pool,
-            start_uid,
-            end_uid,
+            _head(start_uid),
+            _head(end_uid),
             min_middle=min_middle,
             max_middle=max_middle,
             top_k=top_k,
@@ -374,7 +584,7 @@ def search_dialogue_bridges(
             ],
         }
 
-    excluded = set(used_uids or ()) - {start_uid, end_uid}
+    excluded = (set(used_uids or ()) | _plan_used_uids(plan_filename)) - {start_uid, end_uid}
     cfg = PlanConfig(movies=tuple(movies or ()))
 
     return _run(source, cfg, search, excluded, keep_uids=(start_uid, end_uid))
@@ -472,8 +682,8 @@ def generate_dialogue_plan(
         min_lines=min_lines,
         movies=tuple(movies or ()),
         keywords=tuple(keywords or ()),
-        start_uid=start_uid,
-        end_uid=end_uid,
+        start_uid=_head(start_uid) if start_uid else None,
+        end_uid=_head(end_uid) if end_uid else None,
         playful=playful,
         pad_before=pad_before,
         pad_after=pad_after,
@@ -482,7 +692,11 @@ def generate_dialogue_plan(
 
     def generate(pool, actual_source):
         plan = _plan_for_duration(pool, cfg, max_lines, width)
+        settings = asdict(cfg)
+        settings.pop("verified_uids")
+        settings["max_lines"] = max_lines or max(cfg.max_lines, len(plan.steps))
         save_payload = {
+            "dialogue_rules": {"config": settings, "exclude": list(exclude_uids or ())},
             "items": plan.items,
             "dialogue_source": actual_source,
             "target_min_sec": min_sec,

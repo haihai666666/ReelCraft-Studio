@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sqlite3
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +24,7 @@ from movie_editor_agent.dialogue_engine.timing import (
 from movie_editor_agent.tools.dialogue_tools import (
     Source,
     get_dialogue_draft,
+    prepare_dialogue_items,
     validate_dialogue_rows,
 )
 
@@ -444,7 +446,6 @@ def _apply_item_patches(
             patch_errors.append(f"replacements 中的 old_uid='{old_uid}' 未在当前计划中找到。")
             continue
 
-        old_item = patched[match_idx]
         new_items_raw = rep.get("new_items")
         if isinstance(new_items_raw, list):
             inserted = [dict(x) for x in new_items_raw if isinstance(x, dict)]
@@ -459,7 +460,7 @@ def _apply_item_patches(
 
         new_entry: dict = {
             "line_uid": new_uid,
-            "reply_to": str(rep.get("reply_to") or old_item.get("reply_to") or "").strip(),
+            "reply_to": str(rep.get("reply_to") or "").strip(),
         }
         new_end = str(rep.get("end_line_uid") or "").strip()
         if new_end:
@@ -490,8 +491,10 @@ def save_mashup_plan(
     bgm_ducking: bool | None = None,
     verified_uids: list[str] | None = None,
     dialogue_source: Source | None = None,
+    repair_uids: list[str] | None = None,
 ) -> str:
     """【多电影台词混剪唯一专用落盘与硬校验工具】严禁使用 write_file/read_file 手写混剪 JSON！
+    网页端自动对白在落盘前通读全剧，对薄弱接点比较真实候选并局部重排。以保存后的 script_preview 为准。
     支持三种保存方式（优先使用前两种，避免手抄几十条 JSON）：
     1. 传 `draft_id`（来自 generate_dialogue_plan）直接保存刚编排好的剧本，可选附带 `replacements` / `remove_uids` 微调；
     2. 传 `base_plan_filename`（已有计划文件名）+ `replacements` / `remove_uids` 原地局部修补，自动继承原计划的标题、成片名、配乐与来源；
@@ -517,6 +520,7 @@ def save_mashup_plan(
         bgm_ducking: 可选，是否自动压低配乐。省略时沿用同曲计划，新配乐默认关闭。
         verified_uids: 可选，已用原片核实切点的台词 UID，只豁免异常语速筛查。
         dialogue_source: 自动对白计划来源（sample 或 formal）；传 draft_id 或 base_plan_filename 时自动继承。
+        repair_uids: 渲染或审稿打回的 line_uid 列表。配合 base_plan_filename 一次局部修补多处，先复核替换片段的原声，再对修订稿审稿。
     """
     if not DB_PATH.exists():
         return json.dumps(
@@ -533,6 +537,7 @@ def save_mashup_plan(
     eff_pad_a = float(pad_after)
     eff_verified = list(verified_uids) if verified_uids is not None else None
     base_bgm = None
+    prior = {}
 
     working_items: list[dict] | None = list(items) if isinstance(items, list) and items else None
 
@@ -547,6 +552,7 @@ def save_mashup_plan(
                 ensure_ascii=False,
             )
         working_items = [dict(x) for x in draft.get("items") or ()]
+        prior = draft
         if eff_source is None:
             eff_source = draft.get("dialogue_source")
         if eff_min_sec <= 0 and draft.get("target_min_sec"):
@@ -576,6 +582,7 @@ def save_mashup_plan(
                 ensure_ascii=False,
             )
         raw_clips = base_doc.get("clips") or base_doc.get("segments") or []
+        prior = base_doc
         working_items = []
         for clip in raw_clips:
             if not isinstance(clip, dict):
@@ -647,6 +654,42 @@ def save_mashup_plan(
 
     safe_pad_b = max(0.0, min(0.5, eff_pad_b))
     safe_pad_a = max(0.0, min(0.5, eff_pad_a))
+
+    script_review = None
+    if dialogue_source is not None:
+        if prior.get("dialogue_source", dialogue_source) != dialogue_source:
+            return json.dumps({"ok": False, "error": "禁止在同一剧本中切换对白来源"}, ensure_ascii=False)
+        inherited = prior.get("dialogue_rules") or {}
+        config = {"beats": (), "min_lines": 2, "max_lines": max(48, len(items)),
+                  **inherited.get("config", {}), "min_sec": target_min_sec,
+                  "max_sec": target_max_sec or 8.5 * max(48, len(items)),
+                  "pad_before": safe_pad_b, "pad_after": safe_pad_a}
+        removed = [str(u) for u in remove_uids or ()]
+        removed.extend(str(rep.get("old_uid")) for rep in replacements or () if isinstance(rep, dict))
+        retained = {str(x.get("line_uid") or "").split("..")[0] for x in items if isinstance(x, dict)}
+        excluded = [*inherited.get("exclude", []), *(u for u in removed if u.split("..")[0] not in retained)]
+        rules = {"config": config, "exclude": list(dict.fromkeys(excluded))}
+        prior_labels = None
+        if (replacements or remove_uids) and prior:
+            prior_clips = prior.get("clips") or prior.get("segments") or []
+            if prior_clips:
+                prior_labels = [str(c.get("line_uid") or "").strip() for c in prior_clips if isinstance(c, dict)]
+            elif prior.get("items"):
+                prior_labels = [str(x.get("line_uid") or "").strip() for x in prior["items"] if isinstance(x, dict)]
+        try:
+            items, script_review = prepare_dialogue_items(
+                dialogue_source,
+                items,
+                rules,
+                verified_uids or (),
+                prior.get("script_review"),
+                repair_uids or (),
+                prior_labels=prior_labels,
+            )
+        except (TypeError, ValueError, OSError, sqlite3.Error, RuntimeError, subprocess.SubprocessError) as exc:
+            return json.dumps({"ok": False, "saved": False, "validation_errors": [str(exc)]}, ensure_ascii=False)
+    elif repair_uids:
+        return json.dumps({"ok": False, "saved": False, "error": "自动换句需要带来源的对白计划"}, ensure_ascii=False)
 
     expanded_ranges: list[tuple[int, list[str], str]] = []
     all_uids_needed: set[str] = set()
@@ -757,7 +800,8 @@ def save_mashup_plan(
         speaker = next(
             (r[2] for r in span_rows if r[2] and r[2] != "未知"), span_rows[0][2]
         )
-        merged_text = " ".join(r[3].strip() for r in span_rows if r[3].strip())
+        separator = "" if dialogue_source else " "
+        merged_text = separator.join(r[3].strip() for r in span_rows if r[3].strip())
         uid_label = (
             span_uids[0]
             if len(span_uids) == 1
@@ -876,7 +920,7 @@ def save_mashup_plan(
         errors.append(f"BGM 配置校验失败: {e}")
 
     script_preview = [
-        f"{c['index']}. [{c['movie_name']}|{c['speaker']}|{c['start_sec']}-{c['end_sec']}s({c['duration_sec']}s)] {c['text']} ← {c['reply_to']}"
+        f"{c['index']}. [{c['line_uid']}|{c['movie_name']}|{c['speaker']}|{c['start_sec']}-{c['end_sec']}s({c['duration_sec']}s)] {c['text']} ← {c['reply_to']}"
         for c in resolved_clips
     ]
 
@@ -886,6 +930,7 @@ def save_mashup_plan(
                 "ok": False,
                 "saved": False,
                 "validation_errors": errors,
+                "script_review": script_review,
                 "current_clip_count": len(resolved_clips),
                 "expected_duration_sec": expected_duration_sec,
                 "already_used_uids": sorted(used_uids),
@@ -934,10 +979,30 @@ def save_mashup_plan(
         plan_doc["target_max_sec"] = round(float(target_max_sec), 2)
     if dialogue_source is not None:
         plan_doc["dialogue_source"] = dialogue_source
+        plan_doc["dialogue_rules"] = rules
+        plan_doc["script_review"] = script_review
     plan_file_path.write_text(
         json.dumps(plan_doc, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+
+    # 完整 script_review 已写入磁盘计划文件；工具返回值在无硬性换句需求时只返精简摘要，避免考据员追着可选建议反复重排。
+    review_return = script_review
+    if isinstance(script_review, dict) and not script_review.get("needs_replacement") and script_review.get("status") != "fallback":
+        review_return = {
+            "status": script_review.get("status"),
+            "edits_applied": len(script_review.get("edits") or ()),
+            "needs_replacement": [],
+            "pacing_check": script_review.get("pacing_check"),
+            "ready_to_render": True,
+            "note": "剧本已通过审稿与硬校验并保存，无需针对普通衔接建议二次重排，可直接交接渲染。",
+        }
+        if script_review.get("repairs"):
+            review_return["repairs"] = script_review["repairs"]
+        if script_review.get("usage"):
+            review_return["usage"] = script_review["usage"]
+        if script_review.get("reused"):
+            review_return["reused"] = True
 
     return json.dumps(
         {
@@ -951,6 +1016,7 @@ def save_mashup_plan(
             "expected_duration_sec": expected_duration_sec,
             "bgm": bgm_cfg,
             "script_preview": script_preview,
+            "script_review": review_return,
         },
         ensure_ascii=False,
     )

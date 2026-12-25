@@ -79,6 +79,22 @@ def _order(steps: tuple[Candidate, ...]):
     return (-_score(steps), tuple(c.line.uid for c in steps))
 
 
+def score_pair(index, a, end, playful=True) -> Candidate | None:
+    """独立复算两句的接点，沿用全库词频与扩展命中，供桥接和审稿共用。"""
+    if a.movie_name == end.movie_name:
+        return None
+    pair = build_index([a, end], use_vectors=False)
+    pair.vectors = index.vectors
+    for word in index.words.get(a.uid, set()) & index.words.get(end.uid, set()):
+        pair.words.setdefault(a.uid, set()).add(word)
+        pair.by_keyword[word] = {u: index.by_keyword[word][u] for u in (a.uid, end.uid)}
+        pair.weights[word] = index.weights[word]
+    hits = recall_next(pair, a.uid, playful=playful)
+    if end.tag.question_mode == "真实询问" and (extra := _follow_up(a, end)):
+        hits.append(extra)
+    return max(hits, key=lambda c: c.score, default=None)
+
+
 def find_bridges(
     index: DialogueIndex,
     start_uid: str,
@@ -100,12 +116,12 @@ def find_bridges(
     start, end = bank[start_uid], bank[end_uid]
     blocked = set(used_uids or ()) - {start_uid, end_uid}
     text = {u: _key(line) for u, line in bank.items()}
-    banned = {text[u] for u in blocked if u in bank}
+    banned = {k for u in blocked if u in bank for k in bank[u].keys}
 
     if not text[start_uid] or not text[end_uid] or text[start_uid] == text[end_uid]:
         return []
 
-    if text[start_uid] in banned or text[end_uid] in banned:
+    if start.keys & end.keys or (start.keys | end.keys) & banned:
         return []
 
     questions = {
@@ -118,27 +134,7 @@ def find_bridges(
 
     @cache
     def finish(uid: str) -> Candidate | None:
-        a = bank[uid]
-        if a.movie_name == end.movie_name:
-            return None
-
-        pair = build_index([a, end], use_vectors=False)
-        pair.vectors = index.vectors
-
-        shared = index.words.get(uid, set()) & index.words.get(end_uid, set())
-
-        for w in shared:
-            pair.words.setdefault(uid, set()).add(w)
-            pair.by_keyword[w] = {u: index.by_keyword[w][u] for u in (uid, end_uid)}
-
-        hits = recall_next(pair, uid, playful=playful)
-
-        if end_uid in questions:
-            extra = _follow_up(a, end)
-            if extra:
-                hits.append(extra)
-
-        return max(hits, key=lambda c: c.score, default=None)
+        return score_pair(index, bank[uid], end, playful)
 
     @cache
     def outgoing(uid: str):
@@ -181,13 +177,13 @@ def find_bridges(
         for path in frontier:
             uid = path[-1].line.uid if path else start_uid
 
-            seen = {text[start_uid], text[end_uid]}
-            seen.update(text[c.line.uid] for c in path)
+            seen = start.keys | end.keys | banned
+            seen = seen.union(*(c.line.keys for c in path))
 
             for c in outgoing(uid):
                 key = text[c.line.uid]
 
-                if not key or key in banned or key in seen:
+                if not key or c.line.keys & seen:
                     continue
 
                 new_path = path + (c,)

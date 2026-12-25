@@ -241,7 +241,7 @@ def transcribe_audio_window(
         t0 = time.perf_counter()
         with _ASR_LOCK:
             check_cancelled()
-            model, device_used = _get_whisper_model()
+            model, _ = _get_whisper_model()
             segments_gen, _ = model.transcribe(
                 str(wav_path),
                 language="zh",

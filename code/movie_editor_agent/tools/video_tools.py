@@ -10,9 +10,8 @@ import tempfile
 from contextlib import closing
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Annotated
 
-from langchain_core.tools import InjectedToolArg, tool
+from langchain_core.tools import tool
 
 from movie_editor_agent.render_run import publish_media, run_media
 from movie_editor_agent.config import (
@@ -80,6 +79,8 @@ def _probe_summary(video_path: Path) -> dict:
 
     return {
         "duration_sec": duration_sec,
+        "video_duration_sec": float(v_stream.get("duration") or duration_sec),
+        "audio_duration_sec": float((a_stream or {}).get("duration") or duration_sec),
         "width": int(v_stream.get("width", 1280)),
         "height": int(v_stream.get("height", 720)),
         "fps": fps,
@@ -615,7 +616,8 @@ def _mix_bgm_into_video(
     bgm_ducking: bool,
 ) -> tuple[bool, str]:
     """将指定 BGM 从 bgm_start_sec 切入混音进视频（-c:v copy 无损画面，自动响度对齐 + 侧链闪避保人声）。"""
-    video_dur = _probe_summary(src_video)["duration_sec"]
+    src_info = _probe_summary(src_video)
+    video_dur = float(src_info["video_duration_sec"] or src_info["duration_sec"])
     bgm_dur = _probe_summary(bgm_path)["duration_sec"]
 
     if bgm_start_sec < 0 or bgm_start_sec >= max(0.0, bgm_dur - 0.5):
@@ -664,20 +666,20 @@ def _mix_bgm_into_video(
 
     if bgm_ducking:
         filter_complex = (
-            "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            "[0:a]aresample=44100:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,"
             "asetpts=PTS-STARTPTS,asplit=2[dlg_main][dlg_sc];"
             f"{bgm_prep};"
             "[bgm_low][dlg_sc]sidechaincompress=threshold=0.04:ratio=3.5:attack=25:release=250:makeup=1[bgm_duck];"
             "[dlg_main][bgm_duck]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            "alimiter=limit=0.95[outa]"
+            f"alimiter=limit=0.95,apad,atrim=0:{video_dur:.3f},asetpts=PTS-STARTPTS[outa]"
         )
     else:
         filter_complex = (
-            "[0:a]aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            "[0:a]aresample=44100:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,"
             "asetpts=PTS-STARTPTS[dlg_main];"
             f"{bgm_prep};"
             "[dlg_main][bgm_low]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            "alimiter=limit=0.95[outa]"
+            f"alimiter=limit=0.95,apad,atrim=0:{video_dur:.3f},asetpts=PTS-STARTPTS[outa]"
         )
 
     cmd.extend(
@@ -694,7 +696,6 @@ def _mix_bgm_into_video(
             "aac",
             "-b:a",
             "192k",
-            "-shortest",
             "-movflags",
             "+faststart",
             str(dst_video),
@@ -776,6 +777,25 @@ def _load_raw_asr_map(clips: list[dict]) -> dict[str, str]:
         return {}
 
 
+def _revision_request(clips, pending, name, source, stage):
+    for item in pending:
+        pos = item["index"] - 1
+        for side, j in (("prev", pos - 1), ("next", pos + 1)):
+            neighbor = clips[j] if 0 <= j < len(clips) else {}
+            item[f"{side}_uid"] = neighbor.get("line_uid")
+            item[f"{side}_text"] = neighbor.get("text")
+    return json.dumps({
+        "ok": False, "error": f"{stage}未通过，已停止交付，请修复相应片段后重新保存并渲染。",
+        "plan_filename": name or None, "dialogue_source": source,
+        "used_uids": [c.get("line_uid") for c in clips], "needs_cut_review": pending,
+        "checked_clip_count": len(clips),
+        "repair_uids": [item["line_uid"] for item in pending],
+        "action_required": "优先调用 save_mashup_plan(plan_filename=原计划名, base_plan_filename=原计划名, "
+                           "repair_uids=返回的UID列表) 自动修补。若指定范围缺句，请按提示补全；"
+                           "如无可行局部解，再按两侧 UID 搜索桥接并传 replacements。",
+    }, ensure_ascii=False)
+
+
 @tool
 def render_mashup_clips(
     clips: list[dict] | None = None,
@@ -787,7 +807,6 @@ def render_mashup_clips(
     bgm_start_sec: float | None = None,
     bgm_volume: float | None = None,
     bgm_ducking: bool | None = None,
-    comparison_preview: Annotated[bool, InjectedToolArg] = False,
 ) -> str:
     """将多部不同电影的台词片段渲染成【0秒极速硬切】的隔剧对话混剪视频（可选叠加 BGM 与自动人声闪避）。
     自动完成：满屏 16:9 (1280x720) 无黑边统一画幅、loudnorm 人声响度统一、20ms 音频防爆音微淡化、可选 BGM 混音与侧链闪避、自动清理临时文件。
@@ -882,11 +901,42 @@ def render_mashup_clips(
     validated: list[tuple[str, Path, float, float]] = []
     duration_cache: dict[str, float] = {}
     cut_audit: list[dict] = []
-    raw_asr_map = _load_raw_asr_map(clips) if review_dialogue else {}
     fps = 25
     if review_dialogue:
-        from movie_editor_agent.tools.cut_review import PICTURE_FPS, picture_edges, review_cut
+        from movie_editor_agent.tools.cut_review import (
+            PICTURE_FPS,
+            _matches_edges,
+            _spoken,
+            chain_words,
+            check_segment,
+            hear_in_sequence,
+            hear_segment,
+            hear_window,
+            mark_cut_rejected,
+            picture_edges,
+            review_cut,
+            suggest_cut_adjustments,
+        )
+        from movie_editor_agent.tools.dialogue_tools import saved_clip_errors
+        if not all(isinstance(c, dict) for c in clips):
+            return json.dumps({"ok": False, "error": "剧本片段结构无效"}, ensure_ascii=False)
+        try:
+            problems = saved_clip_errors(plan_source, clips)
+            report = plan_data.get("script_review") or {}
+            if not isinstance(report, dict):
+                raise ValueError("剧本的审稿数据格式异常")
+            replacements = set(report.get("needs_replacement") or ())
+            for i, clip in enumerate(clips):
+                if clip.get("line_uid") in replacements:
+                    problems.setdefault(i, "审稿发现疑似错听或残句，尚未找到可靠替换，请先换句")
+        except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
+            return json.dumps({"ok": False, "error": f"完整性复核失败 {exc}"}, ensure_ascii=False)
+        if problems:
+            pending = [dict(index=i+1, line_uid=clips[i].get("line_uid"), text=clips[i].get("text"),
+                            reason=reason) for i, reason in problems.items()]
+            return _revision_request(clips, pending, resolved_plan_name, plan_source, "剧本完整性检查")
         fps = PICTURE_FPS
+        raw_asr_map = _load_raw_asr_map(clips)
     for idx, c in enumerate(clips):
         try:
             m_name, v_path = _resolve_video_path(str(c["movie_name"]))
@@ -953,6 +1003,14 @@ def render_mashup_clips(
         seg_dur = round(cut_end - cut_start, 3)
         if not within_dialogue_duration(seg_dur):
             reason = f"第 {idx + 1} 段《{m_name}》切片 {seg_dur:g} 秒，单段须为 {DIALOGUE_CLIP_RANGE}，请换句。"
+            if review_dialogue:
+                return _revision_request(
+                    clips,
+                    [{"index": idx + 1, "line_uid": c.get("line_uid"), "text": c.get("text"), "reason": reason}],
+                    resolved_plan_name,
+                    plan_source,
+                    "原音轨切点复核",
+                )
             return json.dumps(
                 {
                     "ok": False, "error": reason,
@@ -967,9 +1025,6 @@ def render_mashup_clips(
         for item in cut_audit:
             if item["status"] != "needs_review":
                 continue
-            pos = item["index"] - 1
-            prev_c = clips[pos - 1] if pos > 0 else None
-            next_c = clips[pos + 1] if pos + 1 < len(clips) else None
             pending.append({
                 "index": item["index"],
                 "line_uid": item["line_uid"],
@@ -977,31 +1032,28 @@ def render_mashup_clips(
                 "text": item["text"],
                 "heard_transcript": item["transcript"],
                 "reason": item["reason"],
-                "prev_uid": prev_c.get("line_uid") if isinstance(prev_c, dict) else None,
-                "prev_text": prev_c.get("text") if isinstance(prev_c, dict) else None,
-                "next_uid": next_c.get("line_uid") if isinstance(next_c, dict) else None,
-                "next_text": next_c.get("text") if isinstance(next_c, dict) else None,
             })
-        if pending and not comparison_preview:
-            used_uids = [
-                str(c.get("line_uid") or "").strip()
-                for c in clips
-                if isinstance(c, dict) and c.get("line_uid")
-            ]
-            return json.dumps({
-                "ok": False,
-                "error": "有对白在原片音轨上未通过切点对齐，未开始渲染。这些 UID 禁止原样保留，必须替换或绕开。",
-                "plan_filename": resolved_plan_name or None,
-                "dialogue_source": plan_source,
-                "used_uids": used_uids,
-                "needs_cut_review": pending,
-                "checked_clip_count": len(cut_audit),
-                "action_required": (
-                    "请由 script-researcher 直接用 prev_uid / next_uid 和 used_uids 调用 search_dialogue_bridges 或 "
-                    "search_dialogue_replies 为每个失败 UID 找到替换句（无需先读整份 JSON 文件），再用 "
-                    "save_mashup_plan(plan_filename=原计划名, base_plan_filename=原计划名, replacements=[...]) 原地替换并重渲染。"
-                ),
-            }, ensure_ascii=False)
+        if pending:
+            # 既然本轮需打回换句，顺便快速筛查其余常规片段的独立听审，一次合并上报，省去二次整片编码后再打回
+            for pos, item in enumerate(cut_audit):
+                if item["status"] != "matched_words" or len(_spoken(item["text"])) < 4:
+                    continue
+                _, v_p, c_s, s_d = validated[pos]
+                try:
+                    w_heard = hear_window(v_p, c_s, c_s + s_d)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                    continue
+                if w_reason := check_segment(item["text"], w_heard, chain_words(clips, pos)):
+                    pending.append({
+                        "index": item["index"],
+                        "line_uid": item["line_uid"],
+                        "movie_name": item["movie_name"],
+                        "text": item["text"],
+                        "heard_transcript": w_heard,
+                        "reason": w_reason,
+                    })
+            pending.sort(key=lambda x: x["index"])
+            return _revision_request(clips, pending, resolved_plan_name, plan_source, "原音轨切点复核")
 
     try:
         _check_dialogue_reuse(validated)
@@ -1017,30 +1069,22 @@ def render_mashup_clips(
         staged.parent.mkdir()
         seg_files: list[Path] = []
 
-        for idx, (m_name, v_path, cut_start, seg_dur) in enumerate(validated):
-            seg_out = tmp_path / f"seg_{idx:03d}.mp4"
+        def _encode_one(idx: int, m_name: str, v_path: Path, cut_start: float, seg_dur: float, target_out: Path):
             fade_d = min(0.02, seg_dur / 4.0)
             fade_out_st = max(0.0, seg_dur - fade_d)
-
             vf = (
                 "scale=1280:720:force_original_aspect_ratio=increase,"
                 f"crop=1280:720,setsar=1,fps={fps},format=yuv420p"
             )
+            edge_frames = {"head": 0, "tail": 0}
             if review_dialogue:
                 entry = cut_audit[idx]
-                entry["picture_edge_frames"] = {"head": 0, "tail": 0}
                 if entry["speech_start_sec"] is not None:
-                    try:
-                        head, tail, count = picture_edges(
-                            v_path, cut_start, seg_dur, entry["speech_start_sec"], entry["speech_end_sec"],
-                        )
-                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                        return json.dumps(
-                            {"ok": False, "error": f"第 {idx + 1} 段画面切点检查失败: {exc}"},
-                            ensure_ascii=False,
-                        )
+                    head, tail, count = picture_edges(
+                        v_path, cut_start, seg_dur, entry["speech_start_sec"], entry["speech_end_sec"],
+                    )
                     if head or tail:
-                        entry["picture_edge_frames"] = {"head": head, "tail": tail}
+                        edge_frames = {"head": head, "tail": tail}
                         # 用本段首尾的安全帧补齐画面，维持原音轨时长。
                         vf += (
                             f",trim=start_frame={head}:end_frame={count - tail},setpts=PTS-STARTPTS,"
@@ -1054,10 +1098,12 @@ def render_mashup_clips(
             )
             # 接近上限时按完整视频帧收尾，音轨仍保留经校验的原片区间。
             near_ceiling = seg_dur > MAX_DIALOGUE_CLIP_SEC - 1 / fps
+            if review_dialogue or near_ceiling:
+                # loudnorm 可能将最后一个处理块补满，不能把末尾补出的静音带入下段。
+                af += f",atrim=duration={seg_dur:.3f},asetpts=PTS-STARTPTS"
             if near_ceiling:
                 max_frames = math.floor(MAX_DIALOGUE_CLIP_SEC * fps)
                 vf += f",trim=end_frame={max_frames},setpts=PTS-STARTPTS"
-                af += f",atrim=duration={seg_dur:.3f}"
             cmd = [
                 "ffmpeg",
                 "-y",
@@ -1086,7 +1132,7 @@ def render_mashup_clips(
             ]
             if near_ceiling:
                 cmd.extend(["-t", f"{seg_dur:.3f}"])
-            cmd.append(str(seg_out))
+            cmd.append(str(target_out))
             proc = run_media(
                 cmd,
                 capture_output=True,
@@ -1095,27 +1141,34 @@ def render_mashup_clips(
                 errors="replace",
                 timeout=90,
             )
-            if proc.returncode != 0 or not seg_out.exists():
-                return json.dumps(
-                    {
-                        "ok": False,
-                        "error": f"第 {idx + 1} 段《{m_name}》渲染失败",
-                        "stderr_tail": proc.stderr[-400:],
-                    },
-                    ensure_ascii=False,
-                )
+            if proc.returncode != 0 or not target_out.exists():
+                raise RuntimeError(f"FFmpeg 渲染失败: {proc.stderr[-400:]}")
+            media = _probe_summary(target_out)
+            return media, edge_frames
+
+        for idx, (m_name, v_path, cut_start, seg_dur) in enumerate(validated):
+            seg_out = tmp_path / f"seg_{idx:03d}.mp4"
             try:
-                encoded_sec = _probe_summary(seg_out)["duration_sec"]
+                media, edge_frames = _encode_one(idx, m_name, v_path, cut_start, seg_dur, seg_out)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
                 return json.dumps(
-                    {"ok": False, "error": f"第 {idx + 1} 段无法核验编码后时长: {exc}"},
+                    {"ok": False, "error": f"第 {idx + 1} 段《{m_name}》渲染或画面切点检查失败: {exc}"},
                     ensure_ascii=False,
                 )
+            encoded_sec = media["duration_sec"]
             if not within_dialogue_duration(encoded_sec):
                 reason = (
                     f"第 {idx + 1} 段《{m_name}》编码后 {encoded_sec:g} 秒，"
                     f"单段须为 {DIALOGUE_CLIP_RANGE}，请调整安全缓冲或换句。"
                 )
+                if review_dialogue:
+                    return _revision_request(
+                        clips,
+                        [{"index": idx + 1, "line_uid": clips[idx].get("line_uid"), "text": clips[idx].get("text"), "reason": reason}],
+                        resolved_plan_name,
+                        plan_source,
+                        "编码后独立听审",
+                    )
                 return json.dumps(
                     {
                         "ok": False, "error": reason,
@@ -1124,8 +1177,100 @@ def render_mashup_clips(
                     ensure_ascii=False,
                 )
             if review_dialogue:
-                cut_audit[idx]["encoded_duration_sec"] = encoded_sec
+                entry = cut_audit[idx]
+                entry["picture_edge_frames"] = edge_frames
+                entry["encoded_duration_sec"] = encoded_sec
+                entry["chain_words"] = chain_words(clips, idx)
+                delta = round(abs(media["video_duration_sec"] - media["audio_duration_sec"]), 6)
+                entry["av_delta_sec"] = round(delta, 3)
+                reason = ""
+                if not media["has_audio"] or not media["video_codec"] or delta > 2 / fps:
+                    reason = "编码后缺少音视频轨或音画时长偏差超过两帧"
+                elif entry["status"] == "matched_words":
+                    try:
+                        heard = hear_segment(seg_out)
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                        return json.dumps({"ok": False, "error": f"第 {idx+1} 段独立听审失败 {exc}"}, ensure_ascii=False)
+                    entry["encoded_transcript"] = heard
+                    reason = check_segment(entry["text"], heard, entry["chain_words"])
+                    # 编码后首尾吞字或带入邻句时，自适应微调切点并重切复验（至多 2 次）
+                    if reason:
+                        total_dur = duration_cache[m_name]
+                        for retry_idx, (adj_s, adj_e) in enumerate(
+                            suggest_cut_adjustments(
+                                entry["text"],
+                                heard,
+                                cut_start,
+                                cut_start + seg_dur,
+                                entry["speech_start_sec"],
+                                entry["speech_end_sec"],
+                                total_dur,
+                            ),
+                            start=1,
+                        ):
+                            adj_dur = round(adj_e - adj_s, 3)
+                            retry_out = tmp_path / f"seg_{idx:03d}_r{retry_idx}.mp4"
+                            try:
+                                r_media, r_edges = _encode_one(idx, m_name, v_path, adj_s, adj_dur, retry_out)
+                                r_delta = abs(r_media["video_duration_sec"] - r_media["audio_duration_sec"])
+                                if (
+                                    not within_dialogue_duration(r_media["duration_sec"])
+                                    or not r_media["has_audio"]
+                                    or not r_media["video_codec"]
+                                    or r_delta > 2 / fps
+                                ):
+                                    continue
+                                r_heard = hear_segment(retry_out)
+                                r_reason = check_segment(entry["text"], r_heard, entry["chain_words"])
+                            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                                continue
+                            if not r_reason:
+                                retry_out.replace(seg_out)
+                                entry["start_sec"] = adj_s
+                                entry["end_sec"] = adj_e
+                                entry["picture_edge_frames"] = r_edges
+                                entry["encoded_duration_sec"] = r_media["duration_sec"]
+                                entry["av_delta_sec"] = round(r_delta, 3)
+                                entry["encoded_transcript"] = r_heard
+                                entry["cut_adjusted"] = True
+                                reason = ""
+                                break
+                elif entry["status"] == "translated_speech" and entry["chain_words"]:
+                    reason = "外语原声无法验证中文接龙词，请更换为实际说出接龙词的片段"
+                if reason:
+                    pending.append(dict(index=idx+1, line_uid=entry["line_uid"], text=entry["text"],
+                                        heard_transcript=entry.get("encoded_transcript"), reason=reason))
             seg_files.append(seg_out)
+
+        if review_dialogue and pending:
+            for issue in list(pending):
+                pos = issue["index"] - 1
+                entry = cut_audit[pos]
+                if "encoded_transcript" not in entry:
+                    continue
+                try:
+                    joined = hear_in_sequence(seg_files, pos)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                    return json.dumps({"ok": False, "error": f"第 {pos+1} 段拼接听审失败 {exc}"}, ensure_ascii=False)
+                entry["sequence_transcript"] = joined
+                if not check_segment(entry["text"], joined, entry["chain_words"]):
+                    pending.remove(issue)
+        if review_dialogue and pending:
+            # 将切点调整与串联听审后仍存在固有音轨对齐失败的片段写回缓存，防止后续重复选入
+            for issue in pending:
+                pos = issue["index"] - 1
+                entry = cut_audit[pos]
+                final_heard = entry.get("sequence_transcript") or entry.get("encoded_transcript") or ""
+                if "encoded_transcript" in entry and not _matches_edges(entry["text"], final_heard):
+                    mark_cut_rejected(
+                        validated[pos][1],
+                        entry["text"],
+                        tuple(entry["indexed_sec"]),
+                        entry["line_uid"],
+                        final_heard,
+                        issue["reason"],
+                    )
+            return _revision_request(clips, pending, resolved_plan_name, plan_source, "编码后独立听审")
 
         # 3. 写入 concat 清单，0 秒硬切无损合并
         concat_txt = tmp_path / "list.txt"
@@ -1184,7 +1329,11 @@ def render_mashup_clips(
                     ensure_ascii=False,
                 )
 
-        actual_dur = round(_probe_summary(staged)["duration_sec"], 2)
+        final_media = _probe_summary(staged)
+        actual_dur = round(final_media["duration_sec"], 2)
+        if review_dialogue and (not final_media["has_audio"] or not final_media["video_codec"] or
+                                abs(final_media["video_duration_sec"] - final_media["audio_duration_sec"]) > 2 / fps):
+            return json.dumps({"ok": False, "error": "成片缺少音视频轨或音画时长偏差超过两帧，未交付"}, ensure_ascii=False)
         publish_media(staged, out_path)
 
     result_payload: dict = {
@@ -1207,10 +1356,12 @@ def render_mashup_clips(
         summary = {
             "checked": len(cut_audit),
             "matched_words": sum(item["status"] == "matched_words" for item in cut_audit),
+            "encoded_checked": sum("encoded_transcript" in item for item in cut_audit),
+            "av_delta_sec": round(abs(final_media["video_duration_sec"] - final_media["audio_duration_sec"]), 3),
             "translated_speech": sum(item["status"] == "translated_speech" for item in cut_audit),
             "picture_edges_adjusted": sum(any(item["picture_edge_frames"].values()) for item in cut_audit),
+            "cut_adjusted": sum(bool(item.get("cut_adjusted")) for item in cut_audit),
             "pending": pending,
-            "comparison_preview": comparison_preview,
         }
         review_path.write_text(
             json.dumps({"summary": summary, "clips": cut_audit}, ensure_ascii=False, indent=2),

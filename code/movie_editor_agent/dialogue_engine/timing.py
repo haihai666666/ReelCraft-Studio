@@ -3,6 +3,7 @@
 MIN_DIALOGUE_CLIP_SEC = 0.3
 MAX_DIALOGUE_CLIP_SEC = 8.5
 DIALOGUE_CLIP_RANGE = f"{MIN_DIALOGUE_CLIP_SEC:g}～{MAX_DIALOGUE_CLIP_SEC:g} 秒"
+REVIEW_CACHE_VERSION = 4
 
 
 def within_dialogue_duration(duration: float) -> bool:

@@ -6,8 +6,7 @@ from typing import Any
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
 from deepagents.middleware.memory import MemoryMiddleware
-from langchain_core.messages import AIMessage, ToolMessage, HumanMessage
-from langgraph.checkpoint.memory import MemorySaver
+from langchain_core.messages import AIMessage, ToolMessage
 from movie_editor_agent.config import (
     WORKSPACE_DIR,
     MEMORY_DIR,
@@ -45,7 +44,7 @@ COORDINATOR_SYSTEM_PROMPT = """你是影视剪辑智能体团队的总导演，�
 
 用户仅要求剧本时，保存和审阅完成后直接交付剧本，说明预计时长及待复核切点，停止后续渲染。
 用户要求成片时，委派 video-editor 用 render_mashup_clips 读取已保存的计划。工具会在编码前检查原片音轨。
-若返回 needs_cut_review，立即将原计划文件名（`plan_filename`）、`dialogue_source` 及完整失败列表（含 `line_uid`、`text`、`heard_transcript`、`prev_uid`、`next_uid`、`reason`）转交考据员，要求其**原地替换所有失败 UID**（使用 `base_plan_filename` + `replacements`，禁止原样保留失败 UID，也不要整本重摇），保存后再重新渲染。
+若返回 needs_cut_review，立即将计划文件名、dialogue_source、repair_uids 及失败原因转交考据员，要求其**第一步直接调用** save_mashup_plan(plan_filename=原计划名, base_plan_filename=原计划名, repair_uids=...) 一次局部修补，保持原计划其余内容和配乐（不要先 read_file 或 grep 计划文件）。自动修补无解时再查桥接（传 plan_filename 自动排除已用台词）并用 replacements 保存。重新渲染通过后才可交付。
 以渲染工具的 cut_review 结果描述实际复核范围。仅保存剧本时，报告待复核切点。
 
 用户指定的总时长、句数、电影范围和配乐需求同时适用。
