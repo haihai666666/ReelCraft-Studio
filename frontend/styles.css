@@ -131,7 +131,7 @@ svg { flex: none; vertical-align: middle; }
 .session-list { overflow: auto; flex: 1; padding: 2px 1px; }
 .session-row { position: relative; border-radius: 8px; margin-block: 2px; }
 .session-title { width: 100%; justify-content: space-between; padding-inline-end: 10px; }
-.session-title span, .ellipsis, .stage-heading h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ellipsis, .stage-heading h1 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-title small { flex: none; font-size: 11px; }
 .session-row.is-current, .nav-row.is-current { background: var(--hover); }
 .connection { min-height: 48px; font-size: 12px; border-top: 1px solid var(--line); border-radius: 0; color: var(--muted); }
@@ -265,7 +265,12 @@ svg { flex: none; vertical-align: middle; }
 .activity-line { flex: 1; height: 1px; background: var(--line); }
 .current-step { display: flex; align-items: center; gap: 9px; margin-top: 7px; color: var(--text); }
 .current-step svg, .connection-dot.online + span { color: var(--muted); }
-.spin { display: inline-flex; animation: turn 1.1s linear infinite; }
+.spin { display: inline-flex; flex: none; }
+.spin svg {
+  stroke-width: 2.25;
+  transform-origin: center;
+  animation: turn 1.1s linear infinite;
+}
 @keyframes turn { to { transform: rotate(360deg); } }
 .events { padding: 5px 0 0 1px; }
 .event { color: var(--muted); overflow-wrap: anywhere; }
@@ -411,7 +416,7 @@ dialog::backdrop { background: var(--backdrop); }
   .user-message { max-width: 94%; }
   .btn-label { display: none; }
 }
-@media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .spin svg { animation: none; } }
 
 /* Welcome stills and local appearance settings */
 .rail > .rail-settings { margin-block-start: auto; }

@@ -140,7 +140,7 @@ function renderSessionList() {
     return `<div class="session-row ${current ? "is-current" : ""}">
       <button class="session-title" type="button" data-action="select-session" data-value="${esc(item.id)}"
         title="${esc(item.title)}" ${current ? 'aria-current="true"' : ""}>
-        <span>${esc(item.title)}</span>${state.job?.session === item ? `<span class="spin" aria-label="${t("任务处理中")}">${icon("spinner", 14)}</span>` : `<small>${esc(item.createdAt || "")}</small>`}
+        <span class="ellipsis">${esc(item.title)}</span>${state.job?.session === item ? `<span class="spin" role="img" aria-label="${t("任务处理中")}">${icon("spinner", 14)}</span>` : `<small>${esc(item.createdAt || "")}</small>`}
       </button></div>`;
   }).join("") : `<p class="empty">${query ? t("没有匹配的会话。") : t("发送首条需求后，会话会出现在这里。")}</p>`;
   $("threadTitle").textContent = state.active.messages.length ? state.active.title : t("新建剪辑");
@@ -599,9 +599,10 @@ function updateTurn(view) {
   const current = activity.querySelector(".current-step");
   const live = cancelling ? t(message.cancelLabel || "正在终止媒体进程并清理本轮任务") : liveStatusText(message.liveStatus);
   current.hidden = !running && !cancelling;
-  if (!current.hidden && current.dataset.text !== live) {
-    current.dataset.text = live;
-    current.innerHTML = `<span class="spin">${icon("spinner", 14)}</span><span>${esc(live)}</span>`;
+  if (!current.hidden) {
+    if (!current.firstElementChild) current.innerHTML = `<span class="spin">${icon("spinner", 14)}</span><span></span>`;
+    const label = current.lastElementChild;
+    if (label.textContent !== live) label.textContent = live;
   }
   activity.setAttribute("aria-label", t("执行过程"));
   const reply = article.querySelector(".reply");

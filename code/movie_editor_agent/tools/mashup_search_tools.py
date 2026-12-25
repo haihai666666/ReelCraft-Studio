@@ -13,7 +13,7 @@ import numpy as np
 from langchain_core.tools import tool
 from openai import OpenAI
 
-from movie_editor_agent.config import DATA_DIR, WORKSPACE_DIR, load_env, resolve_bgm
+from movie_editor_agent.config import DATA_DIR, WORKSPACE_DIR, load_env, resolve_mashup_bgm
 from movie_editor_agent.dialogue_engine.retrieval import line_key, needs_timing_check
 from movie_editor_agent.dialogue_engine.timing import (
     DIALOGUE_CLIP_RANGE,
@@ -485,9 +485,9 @@ def save_mashup_plan(
     pad_after: float = 0.18,
     require_adjacent_different_movies: bool = True,
     bgm_name: str = "",
-    bgm_start_sec: float = 0.0,
-    bgm_volume: float = 0.22,
-    bgm_ducking: bool = True,
+    bgm_start_sec: float | None = None,
+    bgm_volume: float | None = None,
+    bgm_ducking: bool | None = None,
     verified_uids: list[str] | None = None,
     dialogue_source: Source | None = None,
 ) -> str:
@@ -512,9 +512,9 @@ def save_mashup_plan(
         pad_after: 每句后缓冲秒数（默认 0.18）。
         require_adjacent_different_movies: 是否强制相邻两句不同电影（默认 True）。
         bgm_name: 可选，配乐名称（来自 list_bgms）；使用 base_plan_filename 时留空自动继承原配乐，传 "none" 可清除配乐。
-        bgm_start_sec: 可选，BGM 从音频自身第几秒开始切入（默认 0.0）。
-        bgm_volume: 可选，BGM 相对音量（0.05~0.50，默认 0.22）。
-        bgm_ducking: 可选，是否开启人声自动闪避（默认 True）。
+        bgm_start_sec: 可选，音频切入秒数。省略时沿用同曲计划，新选 LOSER_BGM 从 8.95 秒切入，其他曲目从 0 秒切入。
+        bgm_volume: 可选，BGM 相对音量（0.05~0.50）。省略时沿用同曲计划，新配乐默认 0.24。
+        bgm_ducking: 可选，是否自动压低配乐。省略时沿用同曲计划，新配乐默认关闭。
         verified_uids: 可选，已用原片核实切点的台词 UID，只豁免异常语速筛查。
         dialogue_source: 自动对白计划来源（sample 或 formal）；传 draft_id 或 base_plan_filename 时自动继承。
     """
@@ -532,10 +532,7 @@ def save_mashup_plan(
     eff_pad_b = float(pad_before)
     eff_pad_a = float(pad_after)
     eff_verified = list(verified_uids) if verified_uids is not None else None
-    eff_bgm_name = (bgm_name or "").strip()
-    eff_bgm_start = float(bgm_start_sec)
-    eff_bgm_vol = float(bgm_volume)
-    eff_bgm_duck = bool(bgm_ducking)
+    base_bgm = None
 
     working_items: list[dict] | None = list(items) if isinstance(items, list) and items else None
 
@@ -610,14 +607,6 @@ def save_mashup_plan(
             if eff_pad_a == 0.18 and "pad_after" in base_assembly:
                 eff_pad_a = float(base_assembly["pad_after"])
             base_bgm = base_assembly.get("bgm")
-            if not eff_bgm_name and isinstance(base_bgm, dict) and base_bgm.get("name"):
-                eff_bgm_name = str(base_bgm["name"]).strip()
-                if eff_bgm_start == 0.0 and "start_sec" in base_bgm:
-                    eff_bgm_start = float(base_bgm["start_sec"])
-                if eff_bgm_vol == 0.22 and "volume" in base_bgm:
-                    eff_bgm_vol = float(base_bgm["volume"])
-                if "ducking" in base_bgm:
-                    eff_bgm_duck = bool(base_bgm["ducking"])
 
     if working_items is None:
         return json.dumps(
@@ -648,9 +637,6 @@ def save_mashup_plan(
             ensure_ascii=False,
         )
 
-    if eff_bgm_name.lower() in {"none", "null", "无"}:
-        eff_bgm_name = ""
-
     items = working_items
     title = eff_title
     output_filename = eff_output
@@ -658,10 +644,6 @@ def save_mashup_plan(
     target_min_sec = eff_min_sec
     target_max_sec = eff_max_sec
     verified_uids = eff_verified
-    bgm_name = eff_bgm_name
-    bgm_start_sec = eff_bgm_start
-    bgm_volume = eff_bgm_vol
-    bgm_ducking = eff_bgm_duck
 
     safe_pad_b = max(0.0, min(0.5, eff_pad_b))
     safe_pad_a = max(0.0, min(0.5, eff_pad_a))
@@ -884,17 +866,14 @@ def save_mashup_plan(
         )
 
     bgm_cfg: dict | None = None
-    if (bgm_name or "").strip():
-        try:
-            canonical_bgm, _ = resolve_bgm(bgm_name)
-            bgm_cfg = {
-                "name": canonical_bgm,
-                "start_sec": max(0.0, float(bgm_start_sec)),
-                "volume": round(max(0.05, min(0.5, float(bgm_volume))), 3),
-                "ducking": bool(bgm_ducking),
-            }
-        except Exception as e:
-            errors.append(f"BGM 配置校验失败: {e}")
+    try:
+        bgm = resolve_mashup_bgm(
+            bgm_name, saved=base_bgm, start_sec=bgm_start_sec, volume=bgm_volume, ducking=bgm_ducking,
+        )
+        if bgm:
+            bgm_cfg = bgm.plan_settings()
+    except (OSError, ValueError, TypeError) as e:
+        errors.append(f"BGM 配置校验失败: {e}")
 
     script_preview = [
         f"{c['index']}. [{c['movie_name']}|{c['speaker']}|{c['start_sec']}-{c['end_sec']}s({c['duration_sec']}s)] {c['text']} ← {c['reply_to']}"
@@ -970,6 +949,7 @@ def save_mashup_plan(
             "clip_count": len(resolved_clips),
             "unique_movies": unique_movies,
             "expected_duration_sec": expected_duration_sec,
+            "bgm": bgm_cfg,
             "script_preview": script_preview,
         },
         ensure_ascii=False,

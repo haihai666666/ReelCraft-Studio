@@ -21,7 +21,7 @@ from movie_editor_agent.config import (
     WORKSPACE_DIR,
     discover_bgms,
     ensure_directories,
-    resolve_bgm,
+    resolve_mashup_bgm,
     resolve_movie,
 )
 from movie_editor_agent.dialogue_engine.retrieval import INDEX_DIR, line_key
@@ -784,9 +784,9 @@ def render_mashup_clips(
     pad_after: float = 0.18,
     plan_filename: str = "",
     bgm_name: str = "",
-    bgm_start_sec: float = 0.0,
-    bgm_volume: float = 0.22,
-    bgm_ducking: bool = True,
+    bgm_start_sec: float | None = None,
+    bgm_volume: float | None = None,
+    bgm_ducking: bool | None = None,
     comparison_preview: Annotated[bool, InjectedToolArg] = False,
 ) -> str:
     """将多部不同电影的台词片段渲染成【0秒极速硬切】的隔剧对话混剪视频（可选叠加 BGM 与自动人声闪避）。
@@ -803,19 +803,16 @@ def render_mashup_clips(
         pad_before: 每句开头前保留的极短缓冲秒数（0.0~0.5，默认 0.12 秒，防快起音吞首字）。
         pad_after: 每句结尾后保留的极短缓冲秒数（0.0~0.5，默认 0.18 秒，防快语速吞尾字）。
         plan_filename: /plans/ 目录下本次使用的混剪计划文件名，直接从磁盘读取。
-        bgm_name: 可选，BGM 名称（来自 list_bgms）；留空则按计划设置处理。
-        bgm_start_sec: 可选，BGM 音频自身的切入起始秒数，对齐视频第 0 秒（默认 0.0）。
-        bgm_volume: 可选，BGM 响度归一化后的相对音量比例（0.05~0.50，默认 0.22，约比人声低 13dB，确保绝不盖过电影台词）。
-        bgm_ducking: 可选，是否开启人声侧链自动闪避（默认 True：人物开口说话时自动进一步压低 BGM，换气间隙鼓点回升）。
+        bgm_name: 可选，BGM 名称（来自 list_bgms）。留空沿用计划，传 "none" 可取消配乐。
+        bgm_start_sec: 可选，音频切入秒数。省略时沿用同曲计划，新选 LOSER_BGM 从 8.95 秒切入，其他曲目从 0 秒切入。
+        bgm_volume: 可选，响度归一化后的音量比例（0.05~0.50）。省略时沿用同曲计划，新配乐默认 0.24。
+        bgm_ducking: 可选，是否自动压低配乐。省略时沿用同曲计划，新配乐默认关闭。
     """
     resolved_clips = clips
     review_dialogue = False
     plan_source = None
     resolved_plan_name = ""
-    eff_bgm_name = (bgm_name or "").strip()
-    eff_bgm_start = float(bgm_start_sec)
-    eff_bgm_vol = float(bgm_volume)
-    eff_bgm_duck = bool(bgm_ducking)
+    plan_bgm = None
 
     if plan_filename and plan_filename.strip():
         cleaned = plan_filename.strip().replace("\\", "/")
@@ -845,16 +842,7 @@ def render_mashup_clips(
                 pad_before = float(assembly["pad_before"])
             if "pad_after" in assembly and pad_after == 0.18:
                 pad_after = float(assembly["pad_after"])
-            # 若调用未显式传入 bgm_name，则自动继承计划文件里记录的 BGM 配置
             plan_bgm = assembly.get("bgm")
-            if not eff_bgm_name and isinstance(plan_bgm, dict) and plan_bgm.get("name"):
-                eff_bgm_name = str(plan_bgm["name"]).strip()
-                if bgm_start_sec == 0.0 and "start_sec" in plan_bgm:
-                    eff_bgm_start = float(plan_bgm["start_sec"])
-                if bgm_volume == 0.22 and "volume" in plan_bgm:
-                    eff_bgm_vol = float(plan_bgm["volume"])
-                if "ducking" in plan_bgm:
-                    eff_bgm_duck = bool(plan_bgm["ducking"])
         if (not output_filename or output_filename == "mashup_dialogue.mp4") and plan_data.get("final_output"):
             output_filename = str(plan_data["final_output"])
 
@@ -868,22 +856,22 @@ def render_mashup_clips(
         )
 
     # 预先校验 BGM 文件与切入点（快速失败，避免白跑几十秒视频渲染）
-    canonical_bgm: str | None = None
-    bgm_path: Path | None = None
-    if eff_bgm_name:
-        try:
-            canonical_bgm, bgm_path = resolve_bgm(eff_bgm_name)
-            bgm_info = _probe_summary(bgm_path)
-            if eff_bgm_start < 0 or eff_bgm_start >= max(0.0, bgm_info["duration_sec"] - 0.5):
+    try:
+        bgm = resolve_mashup_bgm(
+            bgm_name, saved=plan_bgm, start_sec=bgm_start_sec, volume=bgm_volume, ducking=bgm_ducking,
+        )
+        if bgm:
+            bgm_info = _probe_summary(bgm.path)
+            if bgm.start_sec >= max(0.0, bgm_info["duration_sec"] - 0.5):
                 return json.dumps(
                     {
                         "ok": False,
-                        "error": f"BGM 切入点 bgm_start_sec={eff_bgm_start}s 越界（{canonical_bgm} 总时长 {bgm_info['duration_sec']:.2f}s）。",
+                        "error": f"BGM 切入点 bgm_start_sec={bgm.start_sec}s 越界（{bgm.name} 总时长 {bgm_info['duration_sec']:.2f}s）。",
                     },
                     ensure_ascii=False,
                 )
-        except Exception as e:
-            return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
+    except Exception as e:
+        return json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)
 
     clips = resolved_clips
 
@@ -1145,7 +1133,7 @@ def render_mashup_clips(
             "\n".join(f"file '{p.name}'" for p in seg_files),
             encoding="utf-8",
         )
-        merge_target = (tmp_path / "merged_no_bgm.mp4") if bgm_path else staged
+        merge_target = (tmp_path / "merged_no_bgm.mp4") if bgm else staged
         merge_cmd = [
             "ffmpeg",
             "-y",
@@ -1180,15 +1168,15 @@ def render_mashup_clips(
                 ensure_ascii=False,
             )
 
-        # 4. 可选叠加 BGM（-c:v copy 无损画面 + loudnorm 响度统一 + 侧链自动闪避保人声）
-        if bgm_path:
+        # 4. 可选叠加 BGM，按本次解析出的配置决定是否开启侧链闪避。
+        if bgm:
             ok_mix, mix_err = _mix_bgm_into_video(
                 src_video=merge_target,
                 dst_video=staged,
-                bgm_path=bgm_path,
-                bgm_start_sec=eff_bgm_start,
-                bgm_volume=eff_bgm_vol,
-                bgm_ducking=eff_bgm_duck,
+                bgm_path=bgm.path,
+                bgm_start_sec=bgm.start_sec,
+                bgm_volume=bgm.volume,
+                bgm_ducking=bgm.ducking,
             )
             if not ok_mix:
                 return json.dumps(
@@ -1207,12 +1195,12 @@ def render_mashup_clips(
         "actual_duration_sec": actual_dur,
         "file_size_kb": round(out_path.stat().st_size / 1024, 1),
     }
-    if canonical_bgm:
+    if bgm:
         result_payload["bgm"] = {
-            "bgm_name": canonical_bgm,
-            "bgm_start_sec": eff_bgm_start,
-            "bgm_volume": round(max(0.05, min(0.5, eff_bgm_vol)), 3),
-            "bgm_ducking": eff_bgm_duck,
+            "bgm_name": bgm.name,
+            "bgm_start_sec": bgm.start_sec,
+            "bgm_volume": bgm.volume,
+            "bgm_ducking": bgm.ducking,
         }
     if review_dialogue:
         review_path = out_path.with_suffix(".cut_review.json")
