@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from collections import deque
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -150,6 +151,54 @@ def resolve_bgm(bgm_name: str) -> tuple[str, Path]:
             f"BGM 名 '{bgm_name}' 匹配到多首音频 ({matched})，请提供更准确的名称。"
         )
     raise ValueError(f"未找到 BGM '{bgm_name}'。当前可用 BGM: [{available}]")
+
+
+@dataclass(frozen=True)
+class MashupBGM:
+    name: str
+    path: Path
+    start_sec: float
+    volume: float
+    ducking: bool
+
+    def plan_settings(self) -> dict:
+        return {
+            "name": self.name,
+            "start_sec": self.start_sec,
+            "volume": self.volume,
+            "ducking": self.ducking,
+        }
+
+
+def resolve_mashup_bgm(
+    name: str,
+    *,
+    saved: dict | None = None,
+    start_sec: float | None = None,
+    volume: float | None = None,
+    ducking: bool | None = None,
+) -> MashupBGM | None:
+    """保存和渲染共用。优先采用本次参数，其次沿用同曲计划，最后使用曲目默认值。"""
+    settings = saved if isinstance(saved, dict) else {}
+    saved_name = str(settings.get("name") or "").strip()
+    requested = (name or "").strip() or saved_name
+    if requested.casefold() in {"", "none", "null", "无"}:
+        return None
+
+    canonical, path = resolve_bgm(requested)
+    if (name or "").strip() and canonical.casefold() != saved_name.casefold():
+        settings = {}
+
+    # 0 秒和 False 均是有效的用户选择。仅在未传值时继承。
+    default_start = 8.95 if canonical.casefold() == "loser_bgm" else 0.0
+    start = float(start_sec if start_sec is not None else settings.get("start_sec", default_start))
+    gain = float(volume if volume is not None else settings.get("volume", 0.24))
+    duck = ducking if ducking is not None else settings.get("ducking", False)
+    if not math.isfinite(start) or start < 0:
+        raise ValueError("BGM 切入点必须是非负的有限秒数。")
+    if not math.isfinite(gain):
+        raise ValueError("BGM 音量必须是有限数值。")
+    return MashupBGM(canonical, path, start, round(max(0.05, min(0.5, gain)), 3), bool(duck))
 
 
 class SiliconFlowChatOpenAI(ChatOpenAI):
